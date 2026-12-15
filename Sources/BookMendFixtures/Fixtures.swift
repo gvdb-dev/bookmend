@@ -9,7 +9,7 @@ public enum Fixtures {
             AVFormatIDKey: heAAC ? kAudioFormatMPEG4AAC_HE : kAudioFormatMPEG4AAC,
             AVSampleRateKey: sampleRate,
             AVNumberOfChannelsKey: channels,
-            AVEncoderBitRateKey: 64_000 * channels,
+            AVEncoderBitRateKey: (heAAC ? 32_000 : 64_000) * channels,
         ]
         let file = try AVAudioFile(forWriting: url, settings: settings)
         let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: AVAudioChannelCount(channels))!
