@@ -65,12 +65,14 @@ public enum Reencode {
     /// an actor or a task on the cooperative pool.
     @discardableResult
     public static func reencode(_ url: URL, to target: AudioTarget) throws -> URL {
-        try reencode(url, to: target, rename: { Darwin.rename($0.path, $1.path) == 0 ? 0 : errno })
+        try reencode(url, to: target, link: { Darwin.link($0.path, $1.path) == 0 ? 0 : errno },
+                     rename: { Darwin.rename($0.path, $1.path) == 0 ? 0 : errno })
     }
 
-    /// As `reencode`, with the final rename given, for tests of a failed swap only. `rename`
-    /// returns 0, or an `errno`.
-    static func reencode(_ url: URL, to target: AudioTarget, rename: (URL, URL) -> Int32) throws -> URL {
+    /// As `reencode`, with the hard link and the final rename given, for tests of a failed swap
+    /// only. Each returns 0, or an `errno`.
+    static func reencode(_ url: URL, to target: AudioTarget, link: (URL, URL) -> Int32,
+                         rename: (URL, URL) -> Int32) throws -> URL {
         try checkExtension(url)
         try SafeUpdate.checkReplaceable(url)
         let kept = keptURL(for: url)
@@ -85,7 +87,7 @@ public enum Reencode {
             try finish(temp, userData: plan.userData, ftyp: ftyp)
             try verify(temp, length: length, plan: plan)
             try SafeUpdate.copyAttributes(from: url, to: temp)
-            try swap(url, kept: kept, temp: temp, rename: rename)
+            try swap(url, kept: kept, temp: temp, link: link, rename: rename)
         } catch {
             if !SafeUpdate.discard(temp) { throw SafeUpdateError.cleanupFailed(temp.path, after: "\(error)") }
             throw error
@@ -95,18 +97,38 @@ public enum Reencode {
 
     /// The original gets a second name, `kept`, by a hard link (refused if that name is taken),
     /// then the new file is renamed over the original's name: the name always holds a whole
-    /// book. If the rename fails the link is removed again.
-    private static func swap(_ url: URL, kept: URL, temp: URL, rename: (URL, URL) -> Int32) throws {
-        if link(url.path, kept.path) != 0 {
-            let code = errno
-            if code == EEXIST { throw Refused(keptReason) }
-            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    /// book. Where hard links are not available (exFAT, FAT, some SMB shares) the original is
+    /// copied to `kept` instead, and the copy's SHA-256 checked, before the rename. If anything
+    /// fails, `kept` is removed again. Every failure is `Refused`: nothing has changed.
+    private static func swap(_ url: URL, kept: URL, temp: URL, link: (URL, URL) -> Int32,
+                             rename: (URL, URL) -> Int32) throws {
+        func posix(_ code: Int32) -> POSIXError { POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        /// Removes `kept`, then refuses with `why`; says where it is if it cannot be removed.
+        func undo(_ why: String) -> Refused {
+            if unlink(kept.path) != 0 && errno != ENOENT {
+                return Refused(why + ", and the copy of the original at \(kept.path) could not be removed")
+            }
+            return Refused(why)
         }
-        let code = rename(temp, url)
-        guard code != 0 else { return }
-        let failure = POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
-        if unlink(kept.path) != 0 { throw SafeUpdateError.cleanupFailed(kept.path, after: "\(failure)") }
-        throw failure
+        let linked = link(url, kept)
+        if linked == EEXIST { throw Refused(keptReason) }
+        if linked != 0 {
+            // Exclusive: fails if `kept` has appeared meanwhile.
+            if copyfile(url.path, kept.path, nil, copyfile_flags_t(COPYFILE_ALL | COPYFILE_EXCL)) != 0 {
+                let code = errno
+                if code == EEXIST { throw Refused(keptReason) }
+                throw undo("the original could not be kept beside the file (\(posix(code)))")
+            }
+            let same: Bool
+            do {
+                same = try SafeUpdate.sha256(of: kept) == SafeUpdate.sha256(of: url)
+            } catch {
+                throw undo("the copy of the original could not be checked (\(error))")
+            }
+            guard same else { throw undo("the copy of the original does not match it") }
+        }
+        let renamed = rename(temp, url)
+        if renamed != 0 { throw undo("the new file could not take the original's name (\(posix(renamed)))") }
     }
 
     /// The whole `ftyp` box of a file.

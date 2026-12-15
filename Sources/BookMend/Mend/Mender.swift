@@ -21,6 +21,8 @@ public struct MendOutcome: Sendable {
 
 /// The one entry point for changing a file's contents. Every mend goes through `SafeUpdate`.
 public enum Mender {
+    /// With `.reencode` in `only`, this blocks for the whole re-encode, as `Reencode.reencode`
+    /// does: call it from a plain thread, not from an actor or the cooperative pool.
     public static func mend(
         _ url: URL,
         only: Set<Mend> = Set(Mend.allCases).subtracting([.reencode, .parts]),

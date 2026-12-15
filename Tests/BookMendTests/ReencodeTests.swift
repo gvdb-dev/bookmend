@@ -341,10 +341,47 @@ private func isClean(_ url: URL) throws -> Bool {
     try Fixtures.makeAAC(at: url, seconds: 5, sampleRate: 22050, channels: 1)
     let original = try Data(contentsOf: url)
 
-    await #expect(throws: POSIXError(.EIO)) {
+    let target = AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)
+    await #expect(throws: Reencode.Refused("the new file could not take the original's name (\(POSIXError(.EIO)))")) {
         try await offPool {
-            try Reencode.reencode(url, to: AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000), rename: { _, _ in EIO })
+            try Reencode.reencode(url, to: target, link: { Darwin.link($0.path, $1.path) == 0 ? 0 : errno },
+                                  rename: { _, _ in EIO })
         }
+    }
+
+    #expect(try Data(contentsOf: url) == original)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["book.m4b"])
+}
+
+@Test func originalIsCopiedWhereHardLinksAreNotAvailable() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 5, sampleRate: 22050, channels: 1)
+    let original = try Data(contentsOf: url)
+    let target = AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)
+
+    let kept = try await offPool {
+        try Reencode.reencode(url, to: target, link: { _, _ in ENOTSUP },
+                              rename: { Darwin.rename($0.path, $1.path) == 0 ? 0 : errno })
+    }
+
+    #expect(try Data(contentsOf: kept) == original)
+    #expect(try MP4Audio(url).config?.sampleRate == 44100)
+    #expect(try isClean(url))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == ["book.before-bookmend.m4b", "book.m4b"])
+}
+
+@Test func failedSwapAfterCopyLeavesTheOriginal() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 5, sampleRate: 22050, channels: 1)
+    let original = try Data(contentsOf: url)
+    let target = AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)
+
+    await #expect(throws: Reencode.Refused.self) {
+        try await offPool { try Reencode.reencode(url, to: target, link: { _, _ in ENOTSUP }, rename: { _, _ in EIO }) }
     }
 
     #expect(try Data(contentsOf: url) == original)
