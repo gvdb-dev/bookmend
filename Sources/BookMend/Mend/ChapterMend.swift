@@ -5,7 +5,7 @@ import Foundation
 /// the end of the file. The sound is never touched.
 enum ChapterMend {
     /// The `encd` box Apple writes after the text of a chapter sample: the text is UTF-8.
-    private static let encd = Data([0, 0, 0, 12] + Array("encd".utf8) + [0, 0, 1, 0])
+    static let encd = Data([0, 0, 0, 12] + Array("encd".utf8) + [0, 0, 1, 0])
 
     struct Plan {
         /// The chosen list, cleaned.

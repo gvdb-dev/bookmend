@@ -1,0 +1,455 @@
+import AVFoundation
+import Foundation
+
+/// The format a re-encode writes: AAC-LC at this rate, channel count and bit rate.
+public struct AudioTarget: Equatable, Sendable {
+    public var sampleRate: Int
+    public var channels: Int
+    /// Bits per second.
+    public var bitRate: Int
+
+    public init(sampleRate: Int, channels: Int, bitRate: Int) {
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.bitRate = bitRate
+    }
+}
+
+/// The one mend that changes the sound: the whole book is decoded and encoded again in one
+/// format. The original is kept beside the result as `<name>.before-bookmend.<ext>`, and that
+/// kept file is the way back: there is no undo record.
+public enum Reencode {
+    /// Why a re-encode was not done. Nothing was changed.
+    public struct Refused: Error, Equatable, CustomStringConvertible {
+        public let reason: String
+        public init(_ reason: String) { self.reason = reason }
+        public var description: String { reason }
+    }
+
+    static let mp3Reason = "MP3 books are not re-encoded"
+    static let keptReason = "an earlier original is still kept beside this file"
+    /// The new file's length may differ from the original's by this many seconds.
+    static let lengthTolerance = 0.010
+    private static let chapterTimescale: Int32 = 1000
+
+    /// The name the original is kept under: `<name>.before-bookmend.<ext>`.
+    public static func keptURL(for url: URL) -> URL {
+        let name = url.deletingPathExtension().lastPathComponent + ".before-bookmend." + url.pathExtension
+        return url.deletingLastPathComponent().appendingPathComponent(name)
+    }
+
+    /// The first sample entry's rate and channels, and the file's average bit rate rounded to
+    /// the nearest 8 kbps, at least 32 kbps.
+    public static func target(matching url: URL) throws -> AudioTarget {
+        try checkExtension(url)
+        let mp4 = try MP4Audio(url)
+        guard let config = mp4.config else { throw Refused("the first part is not AAC") }
+        let bits = Double(mp4.packets.sizes.reduce(0, +) * 8)
+        let average = mp4.soundDuration > 0 ? bits / mp4.soundDuration : 0
+        let rounded = Int((average / 8000).rounded()) * 8000
+        return AudioTarget(sampleRate: config.sampleRate, channels: config.channels, bitRate: max(32_000, rounded))
+    }
+
+    /// Writes the whole sound again as `target` into a hidden file beside `url`, checks it, then
+    /// renames the original to `<name>.before-bookmend.<ext>` and puts the new file in its
+    /// place, with the original's permissions and extended attributes. The QuickTime chapter
+    /// list is written from the chosen list, cleaned; the original `moov/udta` (tags, cover,
+    /// Nero list) is carried over byte for byte, except its gapless info, which is the new
+    /// file's, and a Nero list that disagreed with the chosen one. Returns the kept original.
+    ///
+    /// Throws `Refused` when it will not or cannot be done, `SafeUpdateError` for a link,
+    /// folder or locked file. On any failure the original is left untouched.
+    @discardableResult
+    public static func reencode(_ url: URL, to target: AudioTarget) throws -> URL {
+        try checkExtension(url)
+        try SafeUpdate.checkReplaceable(url)
+        let kept = keptURL(for: url)
+        var info = stat()
+        if lstat(kept.path, &info) == 0 { throw Refused(keptReason) }
+
+        let plan = try Plan(url)
+        let fm = FileManager.default
+        let temp = url.deletingLastPathComponent().appendingPathComponent(".bookmend-\(UUID().uuidString).\(url.pathExtension)")
+        do {
+            let length = try write(url, to: temp, target: target, chapters: plan.quickTime)
+            try placeUserData(plan.userData, into: temp)
+            try verify(temp, length: length, plan: plan)
+            try SafeUpdate.copyAttributes(from: url, to: temp)
+            try fm.moveItem(at: url, to: kept)
+            do {
+                try fm.moveItem(at: temp, to: url)
+            } catch {
+                try? fm.moveItem(at: kept, to: url)
+                throw error
+            }
+        } catch {
+            if !SafeUpdate.discard(temp) { throw SafeUpdateError.cleanupFailed(temp.path, after: "\(error)") }
+            throw error
+        }
+        return kept
+    }
+
+    private static func checkExtension(_ url: URL) throws {
+        switch url.pathExtension.lowercased() {
+        case "m4b", "m4a": return
+        case "mp3": throw Refused(mp3Reason)
+        default: throw MP4Error.notMP4
+        }
+    }
+
+    // MARK: Chapters and tags
+
+    /// What the new file carries over from the original.
+    struct Plan {
+        /// The QuickTime chapter list to write; empty for none.
+        let quickTime: [Chapter]
+        /// What the Nero list must read back as, or nil when there is none to check.
+        let nero: [Chapter]?
+        /// The original `udta` box, with the Nero list replaced when it disagreed.
+        let userData: Data?
+
+        init(_ url: URL) throws {
+            let audio = try MP4Audio(url)
+            let f = try MappedFile(url)
+            let lists = try FoundLists.read(f, moov: audio.moov)
+            let sound = audio.soundDuration
+            let target = ChapterList.cleaned(
+                ChapterList.chosen(quickTime: lists.quickTime, nero: lists.nero?.chapters, soundDuration: sound),
+                soundDuration: sound)
+            // A file with only a Nero list keeps only that.
+            quickTime = lists.hasQuickTime ? ChapterList.cut(target, to: ChapterList.quickTimeTitleLimit) : []
+
+            guard let udta = try Boxes.child("udta", of: audio.moov, in: f) else {
+                userData = nil
+                nero = nil
+                return
+            }
+            var data = try f.bytes(udta.start..<(udta.start + udta.size))
+            var nero = lists.nero?.chapters
+            if let list = lists.nero, !target.isEmpty {
+                let wanted = ChapterList.cut(target, to: ChapterList.neroTitleLimit)
+                if !ChapterList.same(list.chapters, wanted), let chpl = NeroList.box(wanted, header: list.header) {
+                    let local = MappedFile(data: data)
+                    guard let box = try Boxes.children(of: 0..<local.count, in: local).first,
+                          let old = try Boxes.child("chpl", of: box, in: local) else { throw MP4Error.malformed("udta") }
+                    try MoovEdit.apply([MoovEdit.Change(range: old.start..<(old.start + old.size), bytes: chpl, parents: [box])],
+                                       to: &data)
+                    nero = wanted
+                }
+            }
+            self.nero = nero
+            userData = data
+        }
+    }
+
+    /// Puts `userData` into the new file's `moov` in place of its own `udta`, with the new
+    /// gapless info (`iTunSMPB`): the original's describes the old encoding's priming and length.
+    private static func placeUserData(_ userData: Data?, into temp: URL) throws {
+        guard let userData else { return }
+        let audio = try MP4Audio(temp)
+        let f = try MappedFile(temp)
+        var moov = try f.bytes(audio.moov.start..<(audio.moov.start + audio.moov.size))
+        let local = MappedFile(data: moov)
+        guard let top = try Boxes.children(of: 0..<local.count, in: local).first else { throw MP4Error.malformed("moov") }
+        let old = try Boxes.child("udta", of: top, in: local)
+        var fresh: (item: Data, meta: Data)?
+        if let old, let item = try UserData.gaplessItem(in: local, udta: old),
+           let meta = try Boxes.child("meta", of: old, in: local) {
+            fresh = (try local.bytes(item.start..<(item.start + item.size)), try local.bytes(meta.start..<(meta.start + meta.size)))
+        }
+        let udta = try UserData.withGapless(userData, from: fresh)
+        let range = old.map { $0.start..<($0.start + $0.size) } ?? (top.size..<top.size)
+        try MoovEdit.apply([MoovEdit.Change(range: range, bytes: udta, parents: [top])], to: &moov)
+        try MovieWriter.write(moov: moov, into: temp, placement: .front)
+    }
+
+    // MARK: Writing
+
+    /// Decodes the original to PCM at the target's rate and channels and encodes it, with the
+    /// chapter text track, into `temp`. Returns the length decoded, in seconds.
+    private static func write(_ source: URL, to temp: URL, target: AudioTarget, chapters: [Chapter]) throws -> Double {
+        let asset = AVURLAsset(url: source)
+        let (track, duration) = try wait {
+            guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw Refused("there is no sound track") }
+            return (track, try await track.load(.timeRange).duration)
+        }
+        guard let reader = try? AVAssetReader(asset: asset) else { throw Refused("the sound cannot be read") }
+        let pcm: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: target.sampleRate,
+            AVNumberOfChannelsKey: target.channels, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: pcm)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw Refused("the sound cannot be read") }
+        reader.add(output)
+
+        let writer = try AVAssetWriter(outputURL: temp, fileType: .m4a)
+        defer { removeWriterLeftovers(beside: temp) }
+        writer.shouldOptimizeForNetworkUse = true
+        let bitRate = encoderBitRate(nearest: target.bitRate, sampleRate: target.sampleRate, channels: target.channels)
+        let aac: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: target.sampleRate,
+            AVNumberOfChannelsKey: target.channels, AVEncoderBitRateKey: bitRate,
+        ]
+        guard writer.canApply(outputSettings: aac, forMediaType: .audio) else {
+            throw Refused("AAC at \(target.sampleRate) Hz with \(target.channels) channels cannot be written")
+        }
+        let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: aac)
+        audio.expectsMediaDataInRealTime = false
+        guard writer.canAdd(audio) else { throw Refused("the new file cannot be written") }
+        writer.add(audio)
+        var text: AVAssetWriterInput?
+        if !chapters.isEmpty {
+            let input = AVAssetWriterInput(mediaType: .text, outputSettings: nil, sourceFormatHint: try textFormat())
+            input.expectsMediaDataInRealTime = false
+            input.marksOutputTrackAsEnabled = false
+            let chapterList = AVAssetTrack.AssociationType.chapterList.rawValue
+            guard writer.canAdd(input), audio.canAddTrackAssociation(withTrackOf: input, type: chapterList) else {
+                throw Refused("the chapters cannot be written")
+            }
+            writer.add(input)
+            audio.addTrackAssociation(withTrackOf: input, type: chapterList)
+            text = input
+        }
+
+        guard writer.startWriting() else { throw Refused("the new file cannot be written") }
+        writer.startSession(atSourceTime: .zero)
+        guard reader.startReading() else {
+            writer.cancelWriting()
+            throw Refused("the sound cannot be read")
+        }
+        do {
+            // The writer interleaves the tracks and takes from each input only while it is not
+            // too far ahead of the others, so neither input is waited on alone: each is fed
+            // whenever it is ready, until both are done.
+            let end = duration.seconds.isFinite ? duration.seconds : 0
+            let format = text == nil ? nil : try textFormat()
+            var nextChapter = 0
+            var frames = 0
+            var soundDone = false
+            var lastProgress = Date()
+            while !soundDone || nextChapter < chapters.count {
+                var progressed = false
+                if let text, let format, nextChapter < chapters.count, text.isReadyForMoreMediaData {
+                    let c = chapters[nextChapter]
+                    let next = nextChapter + 1 < chapters.count ? chapters[nextChapter + 1].start : end
+                    guard text.append(try textSample(c.title, from: c.start, to: next, format: format)) else {
+                        throw Refused("the chapters cannot be written")
+                    }
+                    nextChapter += 1
+                    if nextChapter == chapters.count { text.markAsFinished() }
+                    progressed = true
+                }
+                if !soundDone, audio.isReadyForMoreMediaData {
+                    if let buffer = output.copyNextSampleBuffer() {
+                        frames += CMSampleBufferGetNumSamples(buffer)
+                        guard audio.append(buffer) else { throw Refused("the new file cannot be written") }
+                    } else {
+                        guard reader.status == .completed else { throw Refused("the sound could not be read through") }
+                        audio.markAsFinished()
+                        soundDone = true
+                    }
+                    progressed = true
+                }
+                guard writer.status == .writing else { throw Refused("the new file cannot be written") }
+                if progressed {
+                    lastProgress = Date()
+                } else {
+                    guard Date().timeIntervalSince(lastProgress) < 60 else { throw Refused("the new file cannot be written") }
+                    Thread.sleep(forTimeInterval: 0.001)
+                }
+            }
+            let done = DispatchSemaphore(value: 0)
+            writer.finishWriting { done.signal() }
+            done.wait()
+            guard writer.status == .completed else { throw Refused("the new file could not be written") }
+            return Double(frames) / Double(target.sampleRate)
+        } catch {
+            reader.cancelReading()
+            if writer.status == .writing { writer.cancelWriting() }
+            throw error
+        }
+    }
+
+    /// The bit rate nearest `wanted` that the AAC encoder takes at this rate and channel count:
+    /// it takes only some (64 and 80 kbps at 44.1 kHz stereo, say, but not 72). `wanted` when
+    /// the encoder cannot be asked.
+    static func encoderBitRate(nearest wanted: Int, sampleRate: Int, channels: Int) -> Int {
+        let frame = UInt32(4 * channels)
+        var input = AudioStreamBasicDescription(
+            mSampleRate: Double(sampleRate), mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: frame, mFramesPerPacket: 1,
+            mBytesPerFrame: frame, mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 32, mReserved: 0)
+        var output = AudioStreamBasicDescription(
+            mSampleRate: Double(sampleRate), mFormatID: kAudioFormatMPEG4AAC, mFormatFlags: 0, mBytesPerPacket: 0,
+            mFramesPerPacket: 1024, mBytesPerFrame: 0, mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 0, mReserved: 0)
+        var made: AudioConverterRef?
+        guard AudioConverterNew(&input, &output, &made) == noErr, let converter = made else { return wanted }
+        defer { AudioConverterDispose(converter) }
+        var size: UInt32 = 0
+        guard AudioConverterGetPropertyInfo(converter, kAudioConverterApplicableEncodeBitRates, &size, nil) == noErr else {
+            return wanted
+        }
+        var ranges = [AudioValueRange](repeating: AudioValueRange(), count: Int(size) / MemoryLayout<AudioValueRange>.size)
+        guard !ranges.isEmpty,
+              AudioConverterGetProperty(converter, kAudioConverterApplicableEncodeBitRates, &size, &ranges) == noErr
+        else { return wanted }
+        let w = Double(wanted)
+        let nearest = ranges.map { min(max(w, $0.mMinimum), $0.mMaximum) }.min { abs($0 - w) < abs($1 - w) } ?? w
+        return Int(nearest.rounded())
+    }
+
+    /// The writer works in `<temp>.sb-…` beside its output and deletes it some time after it
+    /// has finished, or not at all when it fails: delete it now.
+    private static func removeWriterLeftovers(beside temp: URL) {
+        let folder = temp.deletingLastPathComponent()
+        let prefix = temp.lastPathComponent + ".sb-"
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(prefix) {
+            _ = SafeUpdate.discard(folder.appendingPathComponent(name))
+        }
+    }
+
+    /// A QuickTime text sample description (`text`), as Apple writes for chapter tracks:
+    /// reserved, data reference 1, display flags, justification, background colour, text box,
+    /// reserved, font number and face, reserved, foreground colour, an empty font name.
+    private static func textFormat() throws -> CMFormatDescription {
+        var body = Data(count: 6) + Data(MoovEdit.be(UInt16(1)))
+        body.append(Data(count: 4 + 4 + 6 + 16 + 2 + 2 + 1 + 2 + 6 + 1))
+        let entry = MoovEdit.box("text", body)
+        var format: CMFormatDescription?
+        let status = entry.withUnsafeBytes { raw in
+            CMTextFormatDescriptionCreateFromBigEndianTextDescriptionData(
+                allocator: kCFAllocatorDefault, bigEndianTextDescriptionData: raw.bindMemory(to: UInt8.self).baseAddress!,
+                size: entry.count, flavor: nil, mediaType: kCMMediaType_Text, formatDescriptionOut: &format)
+        }
+        guard status == noErr, let format else { throw Refused("the chapters cannot be written") }
+        return format
+    }
+
+    /// One chapter sample: a 16-bit length, the UTF-8 title, an `encd` box.
+    private static func textSample(_ title: String, from start: Double, to end: Double,
+                                   format: CMFormatDescription) throws -> CMSampleBuffer {
+        let text = ChapterList.truncated(title, to: ChapterList.quickTimeTitleLimit)
+        var bytes = Data(MoovEdit.be(UInt16(text.count)))
+        bytes.append(text)
+        bytes.append(ChapterMend.encd)
+        let scale = Double(chapterTimescale)
+        let from = Int64((start * scale).rounded())
+        let to = max(from + 1, Int64((end * scale).rounded()))
+
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: bytes.count, blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil, offsetToData: 0, dataLength: bytes.count, flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &block) == noErr, let block else { throw Refused("the chapters cannot be written") }
+        let copied = bytes.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0,
+                                          dataLength: bytes.count)
+        }
+        guard copied == noErr else { throw Refused("the chapters cannot be written") }
+        var timing = CMSampleTimingInfo(duration: CMTime(value: to - from, timescale: chapterTimescale),
+                                        presentationTimeStamp: CMTime(value: from, timescale: chapterTimescale),
+                                        decodeTimeStamp: .invalid)
+        var size = bytes.count
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format, sampleCount: 1,
+            sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size,
+            sampleBufferOut: &sample) == noErr, let sample else { throw Refused("the chapters cannot be written") }
+        return sample
+    }
+
+    // MARK: Verifying
+
+    /// One sample description, a full decode with no damage, the original's length within
+    /// 10 ms, and the chapters as planned.
+    private static func verify(_ temp: URL, length: Double, plan: Plan) throws {
+        let audio = try MP4Audio(temp)
+        guard audio.sampleEntryCount == 1 else { throw Refused("the new file still has more than one format") }
+        let listen = try ListenThrough.findings(for: temp)
+        guard listen.listened, listen.damagedPackets.isEmpty else { throw Refused("the new file does not decode cleanly") }
+        let asset = AVURLAsset(url: temp)
+        let playable = try wait {
+            guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw Refused("the new file has no sound") }
+            return try await track.load(.timeRange).duration
+        }.seconds
+        guard abs(playable - length) <= lengthTolerance else { throw Refused("the new file is not as long as the original") }
+        let lists = try FoundLists.read(try MappedFile(temp), moov: audio.moov)
+        let quickTimeRight = plan.quickTime.isEmpty
+            ? !lists.hasQuickTime
+            : lists.quickTime.map { ChapterList.same($0, plan.quickTime, within: lengthTolerance) } == true
+        let neroRight = plan.nero.map { wanted in lists.nero.map { ChapterList.same($0.chapters, wanted) } == true } ?? true
+        guard quickTimeRight, neroRight else { throw Refused("the chapters do not read back as written") }
+    }
+
+    // MARK: Waiting
+
+    private final class Outcome<T>: @unchecked Sendable {
+        var result: Result<T, Error>?
+    }
+
+    /// Runs `work` and waits for it. For AVFoundation's loading, which is only asynchronous.
+    private static func wait<T>(_ work: @escaping @Sendable () async throws -> T) throws -> T {
+        let outcome = Outcome<T>()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            do { outcome.result = .success(try await work()) } catch { outcome.result = .failure(error) }
+            done.signal()
+        }
+        done.wait()
+        guard let result = outcome.result else { throw Refused("the sound cannot be read") }
+        return try result.get()
+    }
+}
+
+/// The parts of `moov/udta` a re-encode looks inside: the iTunes gapless item, a `----` box in
+/// `meta/ilst` whose `name` is `iTunSMPB`.
+enum UserData {
+    /// `meta` is a full box: its children start after version and flags.
+    private static func ilst(of meta: Box, in f: MappedFile) throws -> Box? {
+        guard meta.body.count >= 4 else { return nil }
+        return try Boxes.children(of: (meta.body.lowerBound + 4)..<meta.body.upperBound, in: f).first { $0.type == "ilst" }
+    }
+
+    static func gaplessItem(in f: MappedFile, udta: Box) throws -> Box? {
+        guard let meta = try Boxes.child("meta", of: udta, in: f), let ilst = try ilst(of: meta, in: f) else { return nil }
+        for item in try Boxes.children(of: ilst.body, in: f) where item.type == "----" {
+            for part in try Boxes.children(of: item.body, in: f) where part.type == "name" && part.body.count >= 4 {
+                if try f.bytes((part.body.lowerBound + 4)..<part.body.upperBound) == Data("iTunSMPB".utf8) { return item }
+            }
+        }
+        return nil
+    }
+
+    /// The `udta` bytes with the gapless item `fresh.item` in place of its own, or removed when
+    /// `fresh` is nil. Without one of its own, the item goes at the end of its `ilst`, in a new
+    /// `ilst` at the end of its `meta`, or (with no `meta`) `fresh.meta` goes at its end.
+    static func withGapless(_ udta: Data, from fresh: (item: Data, meta: Data)?) throws -> Data {
+        let f = MappedFile(data: udta)
+        guard let box = try Boxes.children(of: 0..<f.count, in: f).first, box.type == "udta" else {
+            throw MP4Error.malformed("udta")
+        }
+        let meta = try Boxes.child("meta", of: box, in: f)
+        let list = try meta.flatMap { try ilst(of: $0, in: f) }
+        func end(_ b: Box) -> Range<Int> { (b.start + b.size)..<(b.start + b.size) }
+        let change: MoovEdit.Change
+        if let old = try gaplessItem(in: f, udta: box), let meta, let list {
+            change = MoovEdit.Change(range: old.start..<(old.start + old.size), bytes: fresh?.item ?? Data(),
+                                     parents: [box, meta, list])
+        } else if let fresh {
+            if let meta, let list {
+                change = MoovEdit.Change(range: end(list), bytes: fresh.item, parents: [box, meta, list])
+            } else if let meta {
+                change = MoovEdit.Change(range: end(meta), bytes: MoovEdit.box("ilst", fresh.item), parents: [box, meta])
+            } else {
+                change = MoovEdit.Change(range: end(box), bytes: fresh.meta, parents: [box])
+            }
+        } else {
+            return udta
+        }
+        var out = udta
+        try MoovEdit.apply([change], to: &out)
+        return out
+    }
+}

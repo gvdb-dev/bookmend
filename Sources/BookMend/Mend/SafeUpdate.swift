@@ -24,19 +24,8 @@ public enum SafeUpdate {
         verify: (_ copy: URL) throws -> Void
     ) throws {
         let fm = FileManager.default
-        let name = url.lastPathComponent
         let folder = url.deletingLastPathComponent()
-
-        // Resource values describe the item itself: a symbolic link is not resolved.
-        let values = try url.resourceValues(forKeys: [
-            .isRegularFileKey, .isSymbolicLinkKey, .isUserImmutableKey, .isSystemImmutableKey,
-        ])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw SafeUpdateError.notARegularFile(name)
-        }
-        guard values.isUserImmutable != true, values.isSystemImmutable != true,
-              fm.isWritableFile(atPath: url.path), fm.isWritableFile(atPath: folder.path)
-        else { throw SafeUpdateError.locked(name) }
+        try checkReplaceable(url)
 
         // Hidden, in the same folder (same volume, so the swap is atomic), same extension.
         let copy = folder.appendingPathComponent(".bookmend-\(UUID().uuidString).\(url.pathExtension)")
@@ -50,6 +39,23 @@ public enum SafeUpdate {
             if !discard(copy) { throw SafeUpdateError.cleanupFailed(copy.path, after: "\(error)") }
             throw error
         }
+    }
+
+    /// Throws unless `url` is a regular file (not a link, folder or package) that is not
+    /// locked, in a folder that can be written: what replacing it needs.
+    static func checkReplaceable(_ url: URL) throws {
+        let fm = FileManager.default
+        let name = url.lastPathComponent
+        // Resource values describe the item itself: a symbolic link is not resolved.
+        let values = try url.resourceValues(forKeys: [
+            .isRegularFileKey, .isSymbolicLinkKey, .isUserImmutableKey, .isSystemImmutableKey,
+        ])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw SafeUpdateError.notARegularFile(name)
+        }
+        guard values.isUserImmutable != true, values.isSystemImmutable != true,
+              fm.isWritableFile(atPath: url.path), fm.isWritableFile(atPath: url.deletingLastPathComponent().path)
+        else { throw SafeUpdateError.locked(name) }
     }
 
     /// SHA-256 of the file as lowercase hex, read in 4 MB pieces.

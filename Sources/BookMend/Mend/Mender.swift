@@ -8,11 +8,14 @@ public struct MendOutcome {
     public var mended: [Fault]
     public var refused: [(Fault, String)]
     public var undo: UndoRecord?
+    /// The original, kept beside the file after a re-encode; nil otherwise.
+    public var kept: URL?
 
-    public init(mended: [Fault] = [], refused: [(Fault, String)] = [], undo: UndoRecord? = nil) {
+    public init(mended: [Fault] = [], refused: [(Fault, String)] = [], undo: UndoRecord? = nil, kept: URL? = nil) {
         self.mended = mended
         self.refused = refused
         self.undo = undo
+        self.kept = kept
     }
 }
 
@@ -34,6 +37,7 @@ public enum Mender {
         afterChange: ((URL) throws -> Void)?
     ) throws -> MendOutcome {
         var outcome = MendOutcome()
+        if only.contains(.reencode), try reencodeMixed(url, dryRun: dryRun, into: &outcome) { return outcome }
         let silence = only.contains(.silence) ? try SilenceMend.prepare(url, listen: listen, into: &outcome) : nil
         let wantsMovie = only.contains(.index) || only.contains(.length)
         let movie = wantsMovie
@@ -102,6 +106,39 @@ public enum Mender {
             fileName: name, sha256Before: before, sha256After: after, originalLayout: layout,
             soundChanges: silence?.edits.map { SoundChange(offset: $0.offset, original: $0.original) } ?? [])
         return outcome
+    }
+
+    static let afterReencode = "run the mend again after re-encoding"
+
+    /// The re-encode, when it is selected and the parts are not all one format. It runs alone:
+    /// the result is a fresh file, and any fault the quick check still finds in it is left for
+    /// the next mend. Returns false when it has nothing to do, so the other mends run.
+    private static func reencodeMixed(_ url: URL, dryRun: Bool, into outcome: inout MendOutcome) throws -> Bool {
+        switch url.pathExtension.lowercased() {
+        case "m4b", "m4a": break
+        case "mp3":
+            outcome.refused.append((.mixedFormats, Reencode.mp3Reason))
+            return false
+        default: throw MP4Error.notMP4
+        }
+        // A file that is not handled is refused by the other mends.
+        if try QuickCheck.findings(for: url).contains(where: { $0.fault == .notHandled }) { return false }
+        guard try MP4Audio(url).sampleEntryCount > 1 else { return false }
+        if dryRun {
+            outcome.mended.append(.mixedFormats)
+            return true
+        }
+        do {
+            outcome.kept = try Reencode.reencode(url, to: try Reencode.target(matching: url))
+        } catch let refused as Reencode.Refused {
+            outcome.refused.append((.mixedFormats, refused.reason))
+            return true
+        }
+        outcome.mended.append(.mixedFormats)
+        var left: [Fault] = []
+        for finding in try QuickCheck.findings(for: url) where !left.contains(finding.fault) { left.append(finding.fault) }
+        outcome.refused += left.map { ($0, afterReencode) }
+        return true
     }
 
     /// What a chapter mend would write: the chosen list, cleaned. Nil when there is nothing to
