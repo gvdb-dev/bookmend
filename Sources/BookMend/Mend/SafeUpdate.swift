@@ -166,8 +166,15 @@ public enum SafeUpdate {
         return (try? fm.removeItem(at: copy)) != nil
     }
 
-    /// Copies POSIX permissions and extended attributes from one file to another.
+    /// Copies POSIX permissions and extended attributes from one file to another. A system
+    /// attribute (`com.apple.*`) that the system will not let us read or set, such as the
+    /// `com.apple.macl` sandboxed apps leave, is skipped: it is the system's to keep, not ours.
     static func copyAttributes(from source: URL, to dest: URL) throws {
+        try copyAttributes(from: source, to: dest) { path, name, value in setxattr(path, name, value, value.count, 0, 0) }
+    }
+
+    /// As `copyAttributes`, with the setting of one attribute given, for tests only.
+    static func copyAttributes(from source: URL, to dest: URL, set: (String, String, [UInt8]) -> Int32) throws {
         let fm = FileManager.default
         if let perms = try fm.attributesOfItem(atPath: source.path)[.posixPermissions] {
             try fm.setAttributes([.posixPermissions: perms], ofItemAtPath: dest.path)
@@ -176,15 +183,24 @@ public enum SafeUpdate {
         guard size > 0 else { return }
         var names = [CChar](repeating: 0, count: size)
         guard listxattr(source.path, &names, size, 0) == size else { throw CocoaError(.fileReadUnknown) }
+        func isProtected(_ name: String, _ code: Int32) -> Bool {
+            name.hasPrefix("com.apple.") && (code == EPERM || code == EACCES)
+        }
         var start = 0
         while start < size {
             let name = String(cString: Array(names[start...]))
             start += name.utf8.count + 1
             let n = getxattr(source.path, name, nil, 0, 0, 0)
+            if n < 0 && isProtected(name, errno) { continue }
             guard n >= 0 else { throw CocoaError(.fileReadUnknown) }
             var value = [UInt8](repeating: 0, count: n)
-            guard getxattr(source.path, name, &value, n, 0, 0) == n,
-                  setxattr(dest.path, name, value, n, 0, 0) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            let read = getxattr(source.path, name, &value, n, 0, 0)
+            if read < 0 && isProtected(name, errno) { continue }
+            guard read == n else { throw CocoaError(.fileReadUnknown) }
+            if set(dest.path, name, value) != 0 {
+                if isProtected(name, errno) { continue }
+                throw CocoaError(.fileWriteUnknown)
+            }
         }
     }
 }

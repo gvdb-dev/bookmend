@@ -398,3 +398,27 @@ private func realClone(_ a: URL, _ b: URL) -> Int32 { clonefile(a.path, b.path, 
     try Undo.revert(url, with: record)
     #expect(try Data(contentsOf: url) == before)
 }
+
+// MARK: Attributes
+
+@Test func aProtectedSystemAttributeThatCannotBeSetIsSkipped() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let source = dir.appendingPathComponent("a.m4b"), dest = dir.appendingPathComponent("b.m4b")
+    try Data([1]).write(to: source)
+    try Data([2]).write(to: dest)
+    #expect(setxattr(source.path, "com.apple.macl.test", "x", 1, 0, 0) == 0)
+    #expect(setxattr(source.path, "com.example.tag", "hello", 5, 0, 0) == 0)
+    // As the system does for `com.apple.macl`: a protected attribute cannot be set.
+    let protected: (String, String, [UInt8]) -> Int32 = { path, name, value in
+        if name.hasPrefix("com.apple.macl") { errno = EPERM; return -1 }
+        return setxattr(path, name, value, value.count, 0, 0)
+    }
+    try SafeUpdate.copyAttributes(from: source, to: dest, set: protected)
+    var value = [UInt8](repeating: 0, count: 16)
+    #expect(getxattr(dest.path, "com.example.tag", &value, 16, 0, 0) == 5)
+
+    // Any other attribute that cannot be set still stops the copy.
+    let failing: (String, String, [UInt8]) -> Int32 = { _, _, _ in errno = EPERM; return -1 }
+    #expect(throws: (any Error).self) { try SafeUpdate.copyAttributes(from: source, to: dest, set: failing) }
+}
