@@ -31,10 +31,11 @@ public enum SafeUpdate {
         change: (_ copy: URL) throws -> Void,
         verify: (_ copy: URL) throws -> Void
     ) throws {
-        try update(url, change: change, verify: verify,
-                   clone: { clonefile($0.path, $1.path, 0) == 0 ? 0 : errno },
-                   swap: { Darwin.rename($0.path, $1.path) == 0 ? 0 : errno })
+        try update(url, change: change, verify: verify, clone: cloneFile, swap: renameOver)
     }
+
+    static func cloneFile(_ from: URL, _ to: URL) -> Int32 { clonefile(from.path, to.path, 0) == 0 ? 0 : errno }
+    static func renameOver(_ from: URL, _ to: URL) -> Int32 { Darwin.rename(from.path, to.path) == 0 ? 0 : errno }
 
     /// As `update`, with the clone and the swap given, for tests of the fallbacks and of a failed
     /// swap only. Each returns 0, or an `errno`.

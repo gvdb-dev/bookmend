@@ -134,6 +134,13 @@ func reason(_ error: Error) -> String {
         case .swapUncertain(let path, let why):
             return "the swap failed part way (\(why)): the mended file, complete and checked, is at \(path)"
         }
+    case let e as UndoError:
+        switch e {
+        case .fileChangedSince: return "the file has changed since it was mended, so it was left as it is"
+        case .didNotRestore: return "the file could not be restored exactly, so it was left as it is"
+        case .notProven: return "not changed: the undo record could not be shown to give the original back"
+        case .undoFileExists(let path): return "not changed: an undo file is already at \(path)"
+        }
     case let e as CocoaError:
         return e.localizedDescription
     default:

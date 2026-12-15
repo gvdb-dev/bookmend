@@ -56,13 +56,13 @@ struct MappedFile {
 
     /// Hands the bytes of the range to `body` in pieces of at most `size` bytes, in order,
     /// without copying the file into memory.
-    func forEachPiece(of r: Range<Int>, size: Int = 1 << 20, _ body: (UnsafeRawBufferPointer) -> Void) throws {
+    func forEachPiece(of r: Range<Int>, size: Int = 1 << 20, _ body: (UnsafeRawBufferPointer) throws -> Void) throws {
         try check(r.lowerBound, r.count)
-        data.withUnsafeBytes { raw in
+        try data.withUnsafeBytes { raw in
             var pos = r.lowerBound
             while pos < r.upperBound {
                 let n = min(size, r.upperBound - pos)
-                body(UnsafeRawBufferPointer(rebasing: raw[pos..<(pos + n)]))
+                try body(UnsafeRawBufferPointer(rebasing: raw[pos..<(pos + n)]))
                 pos += n
             }
         }

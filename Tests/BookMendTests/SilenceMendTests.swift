@@ -262,3 +262,88 @@ private func clean(_ url: URL) throws -> Bool {
     #expect(try Data(contentsOf: url) == before)
     #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["fail.m4a"])
 }
+
+// MARK: The undo file is written, and proven, before the swap
+
+private func undoFile(_ url: URL) -> URL { Undo.fileURL(for: url) }
+
+private func removeAll(_ url: URL) {
+    try? FileManager.default.removeItem(at: url)
+    try? FileManager.default.removeItem(at: Undo.fileURL(for: url))
+}
+
+@Test func theUndoFileIsOnDiskBeforeTheSwap() throws {
+    let url = try aac(corrupting: [200..<210])
+    defer { removeAll(url) }
+    var seenAtSwap: UndoRecord?
+    let outcome = try Mender.mend(url, only: [.silence], dryRun: false, listen: nil, afterChange: nil, swap: { a, b in
+        seenAtSwap = try? JSONDecoder().decode(UndoRecord.self, from: Data(contentsOf: undoFile(b)))
+        return Darwin.rename(a.path, b.path) == 0 ? 0 : errno
+    })
+    #expect(outcome.mended == [.soundDamaged])
+    #expect(seenAtSwap != nil)
+    #expect(seenAtSwap == outcome.undo)
+    #expect(outcome.undoFile == undoFile(url))
+    let onDisk = try JSONDecoder().decode(UndoRecord.self, from: Data(contentsOf: undoFile(url)))
+    #expect(onDisk == outcome.undo)
+    #expect(onDisk.sha256After == (try SafeUpdate.sha256(of: url)))
+}
+
+@Test func aSwapThatFailsTakesTheUndoFileAway() throws {
+    let url = try aac(corrupting: [200..<210])
+    defer { removeAll(url) }
+    let before = try Data(contentsOf: url)
+    #expect(throws: SafeUpdateError.self) {
+        try Mender.mend(url, only: [.silence], dryRun: false, listen: nil, afterChange: nil, swap: { _, _ in EIO })
+    }
+    #expect(try Data(contentsOf: url) == before)
+    #expect(!FileManager.default.fileExists(atPath: undoFile(url).path))
+}
+
+@Test func aSwapLeftUncertainKeepsTheUndoFile() throws {
+    let url = try aac(corrupting: [200..<210])
+    defer { removeAll(url) }
+    var copyPath: String?
+    do {
+        _ = try Mender.mend(url, only: [.silence], dryRun: false, listen: nil, afterChange: nil,
+                            swap: { _, b in unlink(b.path); return EIO })
+    } catch SafeUpdateError.swapUncertain(let path, _) {
+        copyPath = path
+    }
+    let path = try #require(copyPath)
+    defer { try? FileManager.default.removeItem(atPath: path) }
+    let record = try JSONDecoder().decode(UndoRecord.self, from: Data(contentsOf: undoFile(url)))
+    #expect(record.sha256After == (try SafeUpdate.sha256(of: URL(fileURLWithPath: path))))
+}
+
+@Test func aRecordThatCannotBeProvenRefusesTheMend() throws {
+    let url = try aac(corrupting: [200..<210])
+    defer { removeAll(url) }
+    let before = try Data(contentsOf: url)
+    // A change no record covers, in a box no check reads: only the proof can see it.
+    #expect(throws: UndoError.notProven) {
+        try Mender.mend(url, only: [.silence], dryRun: false, listen: nil, afterChange: { copy in
+            let h = try FileHandle(forUpdating: copy)
+            defer { try? h.close() }
+            try h.seek(toOffset: 9)
+            try h.write(contentsOf: Data([0x5A]))
+        })
+    }
+    #expect(try Data(contentsOf: url) == before)
+    #expect(!FileManager.default.fileExists(atPath: undoFile(url).path))
+    let leftovers = try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
+        .filter { $0.hasPrefix(".bookmend-") }
+    #expect(leftovers.isEmpty)
+}
+
+@Test func anEarlierUndoFileRefusesAMendThatWouldChangeTheFile() throws {
+    let url = try aac(corrupting: [200..<210])
+    defer { removeAll(url) }
+    try Data("{}".utf8).write(to: undoFile(url))
+    let before = try Data(contentsOf: url)
+    let outcome = try Mender.mend(url, only: [.silence])
+    #expect(outcome.mended.isEmpty)
+    #expect(outcome.refused.map(\.0) == [.soundDamaged])
+    #expect(try Data(contentsOf: url) == before)
+    #expect(try Data(contentsOf: undoFile(url)) == Data("{}".utf8))
+}

@@ -18,9 +18,7 @@ func bookmend(arguments: [String], console: Console) -> Int32 {
     }
 }
 
-func undoFileURL(for url: URL) -> URL {
-    url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".bookmend-undo.json")
-}
+func undoFileURL(for url: URL) -> URL { Undo.fileURL(for: url) }
 
 private let partsJournalName = ".bookmend-parts-undo.json"
 
@@ -191,7 +189,8 @@ final class Runner {
                 say("\(name): not mended: \(why)")
                 return
             }
-            let outcome = try Mender.mend(item.url, only: fileMends, dryRun: options.dryRun, listen: heard)
+            // The undo file is written by the mend, before the mended file takes the original's place.
+            let outcome = try Mender.mend(item.url, only: fileMends, dryRun: options.dryRun, listen: heard, undoFile: undoFile)
             result.mended = outcome.mended
             result.refused = outcome.refused.map { Refusal(fault: $0.0, reason: $0.1) }
             for fault in outcome.mended { say("\(name): \(mendedText(fault, dryRun: options.dryRun))") }
@@ -205,27 +204,14 @@ final class Runner {
                 if !outcome.mended.isEmpty { raise(1) }
             }
             if let kept = outcome.kept { say("\(name): the original is kept at \(kept.path)") }
-            if let record = outcome.undo { writeUndo(record, to: undoFile, name: name) }
         } catch let error as SafeUpdateError {
+            refuse(&result, name, reason(error), faultsBeingMended(in: findings))
+        } catch let error as UndoError {
             refuse(&result, name, reason(error), faultsBeingMended(in: findings))
         } catch let error as Reencode.Refused {
             refuse(&result, name, reason(error), faultsBeingMended(in: findings))
         } catch {
             problem(name, reason(error))
-        }
-    }
-
-    /// Writes the undo file. When that fails the file is already mended: the record goes to
-    /// standard error so it is not lost, and the run says it cannot be undone automatically.
-    private func writeUndo(_ record: UndoRecord, to file: URL, name: String) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        do {
-            try encoder.encode(record).write(to: file, options: .atomic)
-        } catch {
-            console.err("\(name): mended, but the undo file could not be written (\(reason(error))), so the mend cannot be undone automatically. The record follows:\n")
-            if let data = try? encoder.encode(record) { console.err(String(decoding: data, as: UTF8.self) + "\n") }
-            raise(1)
         }
     }
 

@@ -333,3 +333,68 @@ private func realClone(_ a: URL, _ b: URL) -> Int32 { clonefile(a.path, b.path, 
     #expect(getxattr(url.path, "com.example.tag", &value, 16, 0, 0) == 5)
     #expect(try hidden(in: dir).isEmpty)
 }
+
+// MARK: Proving an undo record before the swap
+
+@Test func aRecordIsProvenOnlyWhenItRestoresTheOriginal() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let ftyp = box("ftyp", Data(count: 8))
+    let moov = box("moov", Data((0..<30).map { UInt8($0) }))
+    var body = Data((0..<100).map { UInt8($0) })
+    let before = ftyp + moov + box("mdat", body)
+    body[10] = 0xEE
+    let url = dir.appendingPathComponent("a.m4b")
+    try (ftyp + box("mdat", body) + moov).write(to: url)
+    var record = UndoRecord(
+        fileName: "a.m4b", sha256Before: try sha(before, in: dir), sha256After: try SafeUpdate.sha256(of: url),
+        originalLayout: [UndoBox(type: "ftyp"), UndoBox(type: "moov"), UndoBox(type: "mdat")],
+        soundChanges: [SoundChange(offset: ftyp.count + moov.count + 8 + 10, original: Data([10]))])
+    #expect(try Undo.restores(record, from: url))
+    record.soundChanges = []
+    #expect(try !Undo.restores(record, from: url))
+    record.originalLayout = [UndoBox(type: "ftyp"), UndoBox(type: "mdat"), UndoBox(type: "moov")]
+    #expect(try !Undo.restores(record, from: url))
+    // A change past the end of what the record rebuilds is not a record that restores.
+    record.originalLayout = [UndoBox(type: "ftyp"), UndoBox(type: "moov"), UndoBox(type: "mdat")]
+    record.soundChanges = [SoundChange(offset: before.count, original: Data([1]))]
+    #expect(try !Undo.restores(record, from: url))
+}
+
+@Test func aRecordWithoutALayoutIsProvenOverTheWholeFile() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var data = Data((0..<20_000).map { UInt8($0 % 249) })
+    let before = data
+    data.replaceSubrange(5000..<5003, with: [0, 0, 0])
+    data.replaceSubrange(9000..<9001, with: [0])
+    let url = dir.appendingPathComponent("a.mp3")
+    try data.write(to: url)
+    let record = UndoRecord(
+        fileName: "a.mp3", sha256Before: try sha(before, in: dir), sha256After: try SafeUpdate.sha256(of: url),
+        soundChanges: [SoundChange(offset: 5000, original: before[5000..<5003]),
+                       SoundChange(offset: 9000, original: before[9000..<9001])])
+    #expect(try Undo.restores(record, from: url))
+    var wrong = record
+    wrong.soundChanges.removeLast()
+    #expect(try !Undo.restores(wrong, from: url))
+}
+
+@Test func aBoxWhoseHeaderWasGivenItsSizeIsPutBackWithTheOldHeader() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let ftyp = box("ftyp", Data(count: 8))
+    let moov = box("moov", Data(count: 16))
+    let sound = Data((0..<64).map { UInt8($0) })
+    // Before: the last box says size 0, "to the end of the file".
+    let zeroHeader = Data([0, 0, 0, 0]) + Data("mdat".utf8)
+    let before = ftyp + moov + zeroHeader + sound
+    let url = dir.appendingPathComponent("a.m4b")
+    try (ftyp + moov + box("mdat", sound) + box("mdat", Data([1, 2, 3]))).write(to: url)
+    let record = UndoRecord(
+        fileName: "a.m4b", sha256Before: try sha(before, in: dir), sha256After: try SafeUpdate.sha256(of: url),
+        originalLayout: [UndoBox(type: "ftyp"), UndoBox(type: "moov"), UndoBox(type: "mdat", header: zeroHeader)])
+    #expect(try Undo.restores(record, from: url))
+    try Undo.revert(url, with: record)
+    #expect(try Data(contentsOf: url) == before)
+}

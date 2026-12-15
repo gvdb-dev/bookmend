@@ -398,3 +398,33 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
     #expect(try QuickCheck.findings(for: url).isEmpty)
     #expect(try Mender.mend(url, only: [.chapters]).undo == nil)
 }
+
+@Test func aLastBoxOfSizeZeroIsGivenItsSizeAndTheMendCanBeUndone() throws {
+    let url = try book()
+    let original = tempURL("original.m4b")
+    defer {
+        for u in [url, original, Undo.fileURL(for: url)] { try? FileManager.default.removeItem(at: u) }
+    }
+    try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D")])
+    try Fixtures.addNeroChapters(url, [(0, "Alpha"), (10, "Beta"), (20, "Gamma")])
+    // The last top-level box says size 0: it runs to the end of the file.
+    let f = try MappedFile(url)
+    let last = try #require(try Boxes.children(of: 0..<f.count, in: f).last)
+    #expect(last.type == "mdat")
+    let h = try FileHandle(forUpdating: url)
+    try h.seek(toOffset: UInt64(last.start))
+    try h.write(contentsOf: Data([0, 0, 0, 0]))
+    try h.close()
+    try FileManager.default.copyItem(at: url, to: original)
+    let shaBefore = try SafeUpdate.sha256(of: url)
+    let typesBefore = try topTypes(url)
+
+    let outcome = try Mender.mend(url, only: [.chapters])
+    #expect(Set(outcome.mended) == [.chaptersDisagree, .chaptersBroken])
+    #expect(try topTypes(url) == typesBefore + ["mdat"])
+    #expect(try soundIsUntouched(original, url))
+    let undo = try #require(outcome.undo)
+    #expect(undo.originalLayout?.map(\.type) == typesBefore)
+    try Undo.revert(url, with: undo)
+    #expect(try SafeUpdate.sha256(of: url) == shaBefore)
+}

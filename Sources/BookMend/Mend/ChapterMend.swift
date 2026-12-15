@@ -81,6 +81,12 @@ enum ChapterMend {
             return nil
         }
         if target.isEmpty { return refuseAll("no chapter would be left") }
+        // New titles go in a box after the last one, which must then say its size. A size-0 box
+        // ("to the end of the file") over 4 GB cannot say it without moving everything after it.
+        if let last = try Boxes.children(of: 0..<f.count, in: f).last, try f.u32(at: last.start) == 0,
+           last.size > Int(UInt32.max) {
+            return refuseAll("the last box of the file has no stated size and is too large to be given one")
+        }
         if !ChapterList.problems(target, soundDuration: sound).isEmpty { return refuseAll("the chapters cannot be put in order") }
 
         var quickTime: QuickTimeWrite?
@@ -289,14 +295,39 @@ enum ChapterMend {
         return (changes, appended)
     }
 
-    /// Appends an `mdat` holding `samples` to the end of `file`.
-    static func append(samples: Data, to file: URL) throws {
+    /// A top-level box whose header a mend changed: its place among the top-level boxes, and
+    /// its original header.
+    struct ResizedHeader {
+        let index: Int
+        let header: Data
+    }
+
+    /// Appends an `mdat` holding `samples` to the end of `file`. A last box of size 0 ("to the
+    /// end of the file") would take the new box into itself, so it is first given its real size;
+    /// its old header is returned, for the undo record.
+    static func append(samples: Data, to file: URL) throws -> ResizedHeader? {
         guard samples.count <= Int(UInt32.max) - 8 else { throw MP4Error.malformed("chapter samples") }
+        var resized: ResizedHeader?
+        var size: (at: Int, value: UInt32)?
+        do { // the mapping ends here, before the file is written
+            let f = try MappedFile(file)
+            let top = try Boxes.children(of: 0..<f.count, in: f)
+            if let last = top.last, try f.u32(at: last.start) == 0 {
+                guard last.size <= Int(UInt32.max) else { throw MP4Error.malformed("size-0 box too large") }
+                resized = ResizedHeader(index: top.count - 1, header: try f.bytes(last.start..<(last.start + 8)))
+                size = (last.start, UInt32(last.size))
+            }
+        }
         let handle = try FileHandle(forUpdating: file)
         defer { try? handle.close() }
+        if let size {
+            try handle.seek(toOffset: UInt64(size.at))
+            try handle.write(contentsOf: Data(MoovEdit.be(size.value)))
+        }
         try handle.seekToEnd()
         try handle.write(contentsOf: MoovEdit.box("mdat", samples))
         try handle.close()
+        return resized
     }
 
     // MARK: Verifying

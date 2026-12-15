@@ -10,33 +10,45 @@ public struct MendOutcome: Sendable {
     public var undo: UndoRecord?
     /// The original, kept beside the file after a re-encode; nil otherwise.
     public var kept: URL?
+    /// Where `undo` was written, before the mended file took the original's place.
+    public var undoFile: URL?
 
-    public init(mended: [Fault] = [], refused: [(Fault, String)] = [], undo: UndoRecord? = nil, kept: URL? = nil) {
+    public init(mended: [Fault] = [], refused: [(Fault, String)] = [], undo: UndoRecord? = nil, kept: URL? = nil,
+                undoFile: URL? = nil) {
         self.mended = mended
         self.refused = refused
         self.undo = undo
         self.kept = kept
+        self.undoFile = undoFile
     }
 }
 
 /// The one entry point for changing a file's contents. Every mend goes through `SafeUpdate`.
 public enum Mender {
+    /// The undo record is written to `undoFile` (by default `Undo.fileURL(for: url)`), and
+    /// flushed, before the mended file takes the original's place, and only once it has been
+    /// shown to give the original back from the mended copy. While an undo file is at that name,
+    /// a mend that would change the file is refused.
+    ///
     /// With `.reencode` in `only`, this blocks for the whole re-encode, as `Reencode.reencode`
     /// does: call it from a plain thread, not from an actor or the cooperative pool.
     public static func mend(
         _ url: URL,
         only: Set<Mend> = Set(Mend.allCases).subtracting([.reencode, .parts]),
         dryRun: Bool = false,
-        listen: ListenResult? = nil
+        listen: ListenResult? = nil,
+        undoFile: URL? = nil
     ) throws -> MendOutcome {
-        try mend(url, only: only, dryRun: dryRun, listen: listen, afterChange: nil)
+        try mend(url, only: only, dryRun: dryRun, listen: listen, undoFile: undoFile, afterChange: nil, swap: nil)
     }
 
+    static let earlierUndo = "an earlier mend can be undone first"
+
     /// As `mend`, with a hook that runs on the working copy after the changes are written and
-    /// before they are verified. For tests of the fail-safe path only.
+    /// before they are verified, and the swap given. For tests of the fail-safe paths only.
     static func mend(
-        _ url: URL, only: Set<Mend>, dryRun: Bool, listen: ListenResult?,
-        afterChange: ((URL) throws -> Void)?
+        _ url: URL, only: Set<Mend>, dryRun: Bool, listen: ListenResult?, undoFile: URL? = nil,
+        afterChange: ((URL) throws -> Void)?, swap: ((URL, URL) -> Int32)? = nil
     ) throws -> MendOutcome {
         var outcome = MendOutcome()
         if only.contains(.reencode), try reencodeMixed(url, dryRun: dryRun, into: &outcome) { return outcome }
@@ -47,6 +59,14 @@ public enum Mender {
             : nil
         let chapters = only.contains(.chapters) ? try ChapterMend.prepare(url, into: &outcome) : nil
         if silence == nil && movie == nil && chapters == nil { return outcome }
+        let undoFile = undoFile ?? Undo.fileURL(for: url)
+        var exists = stat()
+        if lstat(undoFile.path, &exists) == 0 {
+            var planned: [Fault] = silence != nil ? [.soundDamaged] : []
+            planned += (movie?.faults ?? []) + (chapters?.faults ?? [])
+            outcome.refused += planned.map { ($0, earlierUndo) }
+            return outcome
+        }
         if dryRun {
             if silence != nil { outcome.mended.append(.soundDamaged) }
             if let movie { outcome.mended += movie.faults }
@@ -59,28 +79,38 @@ public enum Mender {
         let name = url.lastPathComponent
         let before = try SafeUpdate.sha256(of: url)
         let size = try MappedFile(url).count
-        var after = ""
         var layout: [UndoBox]?
         var indexRefused = false
+        var record: UndoRecord?
         do {
             try SafeUpdate.update(url, change: { copy in
                 if let silence { try SilenceMend.apply(silence, to: copy) }
                 if movie != nil || chapters != nil {
                     var moov = try movie?.moov ?? Self.movieBox(of: copy)
                     var appended = false
+                    var resized: ChapterMend.ResizedHeader?
+                    let boxesBefore = try Self.topLevelCount(of: copy)
                     if let chapters {
                         let (changed, samples) = try ChapterMend.rewrite(moov, plan: chapters, appendAt: try MappedFile(copy).count)
                         moov = changed
                         if let samples {
-                            try ChapterMend.append(samples: samples, to: copy)
+                            resized = try ChapterMend.append(samples: samples, to: copy)
                             appended = true
                         }
                     }
                     (layout, indexRefused) = try IndexMend.apply(
                         moov: moov, fixIndex: movie?.fixIndex ?? false,
                         mustWrite: movie?.fixLength == true || chapters != nil, to: copy, into: &outcome)
-                    // The appended chapter samples were not in the file before: undo leaves them out.
-                    if appended { layout?.removeLast() }
+                    // The appended chapter samples were not in the file before: undo leaves them
+                    // out. The layout read from the copy must then be the original's and one more.
+                    if appended, var l = layout {
+                        guard l.count == boxesBefore + 1, l.last?.type == "mdat" else {
+                            throw SilenceMend.VerifyError("the appended chapter titles are not a box of their own")
+                        }
+                        l.removeLast()
+                        if let resized { l[resized.index].header = resized.header }
+                        layout = l
+                    }
                 }
                 if silence == nil && layout == nil { throw NothingChanged() }
                 try afterChange?(copy)
@@ -94,19 +124,32 @@ public enum Mender {
                                              changedTrack: chapters.changedTrack)
                 }
                 if let chapters { try ChapterMend.check(copy, plan: chapters) }
-                after = try SafeUpdate.sha256(of: copy)
-            })
+                // The undo record is proven on the copy, then put on disk, before the swap.
+                let made = UndoRecord(
+                    fileName: name, sha256Before: before, sha256After: try SafeUpdate.sha256(of: copy),
+                    originalLayout: layout,
+                    soundChanges: silence?.edits.map { SoundChange(offset: $0.offset, original: $0.original) } ?? [])
+                guard try Undo.restores(made, from: copy) else { throw UndoError.notProven }
+                try Undo.write(made, to: undoFile)
+                record = made
+            }, clone: SafeUpdate.cloneFile, swap: swap ?? SafeUpdate.renameOver)
         } catch is NothingChanged {
             return outcome
+        } catch {
+            // The original is still at its name unless the swap was left part way: then the
+            // record belongs to the new file, wherever it is, and is kept.
+            if record != nil {
+                if case SafeUpdateError.swapUncertain = error {} else { _ = unlink(undoFile.path) }
+            }
+            throw error
         }
         if silence != nil { outcome.mended.append(.soundDamaged) }
         if let movie {
             outcome.mended += movie.faults.filter { !($0 == .indexAtEnd && indexRefused) }
         }
         if let chapters { outcome.mended += chapters.faults }
-        outcome.undo = UndoRecord(
-            fileName: name, sha256Before: before, sha256After: after, originalLayout: layout,
-            soundChanges: silence?.edits.map { SoundChange(offset: $0.offset, original: $0.original) } ?? [])
+        outcome.undo = record
+        outcome.undoFile = undoFile
         return outcome
     }
 
@@ -156,6 +199,11 @@ public enum Mender {
     public static func plannedChapters(for url: URL) throws -> [Chapter]? {
         var outcome = MendOutcome()
         return try ChapterMend.prepare(url, into: &outcome)?.target
+    }
+
+    private static func topLevelCount(of url: URL) throws -> Int {
+        let f = try MappedFile(url)
+        return try Boxes.children(of: 0..<f.count, in: f).count
     }
 
     /// The whole `moov` box of a file, as it is.
