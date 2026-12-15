@@ -9,37 +9,114 @@ public enum SafeUpdateError: Error, Equatable {
     /// The write was abandoned but the working copy could not be deleted: its path, and what
     /// went wrong first.
     case cleanupFailed(String, after: String)
+    /// The checked copy could not be put in the file's place. The original is still at its
+    /// name, unchanged, and the copy is gone.
+    case swapFailed(String, reason: String)
+    /// The swap failed part way and the original is not at its name: the new file, complete
+    /// and checked, is at this path. Nothing was deleted.
+    case swapUncertain(String, reason: String)
 }
 
 /// The one way BookMend changes the inside of a user's file:
 /// copy it, change the copy, check the copy, then swap the copy in.
 public enum SafeUpdate {
     /// - Parameters:
-    ///   - url: The file to update. Left untouched if anything throws.
+    ///   - url: The file to update. Left untouched if anything throws, except
+    ///     `SafeUpdateError.swapUncertain`, which says where the new file is.
     ///   - change: Modifies the copy at the URL it is given.
-    ///   - verify: Throws if the changed copy is not acceptable.
+    ///   - verify: Throws if the changed copy is not acceptable. The last step before the swap:
+    ///     what must be on disk before the file changes (an undo record) is written here.
     public static func update(
         _ url: URL,
         change: (_ copy: URL) throws -> Void,
         verify: (_ copy: URL) throws -> Void
     ) throws {
-        let fm = FileManager.default
+        try update(url, change: change, verify: verify,
+                   clone: { clonefile($0.path, $1.path, 0) == 0 ? 0 : errno },
+                   swap: { Darwin.rename($0.path, $1.path) == 0 ? 0 : errno })
+    }
+
+    /// As `update`, with the clone and the swap given, for tests of the fallbacks and of a failed
+    /// swap only. Each returns 0, or an `errno`.
+    static func update(
+        _ url: URL,
+        change: (_ copy: URL) throws -> Void,
+        verify: (_ copy: URL) throws -> Void,
+        clone: (URL, URL) -> Int32,
+        swap: (URL, URL) -> Int32
+    ) throws {
         let folder = url.deletingLastPathComponent()
         try checkReplaceable(url)
 
-        // Hidden, in the same folder (same volume, so the swap is atomic), same extension.
+        // Hidden, in the same folder (same volume, so the rename is atomic), same extension.
         let copy = folder.appendingPathComponent(".bookmend-\(UUID().uuidString).\(url.pathExtension)")
         do {
-            // On APFS this is an instant copy-on-write clone.
-            try fm.copyItem(at: url, to: copy)
+            try makeCopy(of: url, at: copy, clone: clone)
             try change(copy)
             try verify(copy)
-            _ = try fm.replaceItemAt(url, withItemAt: copy)
+            try flush(copy)
         } catch {
             if !discard(copy) { throw SafeUpdateError.cleanupFailed(copy.path, after: "\(error)") }
             throw error
         }
+        try put(copy, at: url, swap: swap)
+        flushFolder(folder)
     }
+
+    /// A clone where the volume can make one (APFS: instant, and no extra space), otherwise a
+    /// plain copy of the data, permissions, extended attributes and dates.
+    static func makeCopy(of url: URL, at copy: URL, clone: (URL, URL) -> Int32) throws {
+        let cloned = clone(url, copy)
+        if cloned == 0 { return }
+        if cloned == EEXIST { throw posix(cloned) }
+        _ = unlink(copy.path) // a clone that failed part way
+        guard copyfile(url.path, copy.path, nil, copyfile_flags_t(COPYFILE_ALL | COPYFILE_EXCL)) == 0 else {
+            throw posix(errno)
+        }
+    }
+
+    /// Forces the file's data to the disk itself, not only to the drive's cache. Where the
+    /// volume does not offer that (some network and FAT volumes), a plain `fsync`.
+    static func flush(_ file: URL) throws {
+        let fd = open(file.path, O_RDONLY)
+        guard fd >= 0 else { throw posix(errno) }
+        defer { close(fd) }
+        if fcntl(fd, F_FULLFSYNC) == 0 { return }
+        guard fsync(fd) == 0 else { throw posix(errno) }
+    }
+
+    /// Makes a rename in the folder durable. Best effort: by then the swap is made either way.
+    static func flushFolder(_ folder: URL) {
+        let fd = open(folder.path, O_RDONLY)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        if fcntl(fd, F_FULLFSYNC) != 0 { _ = fsync(fd) }
+    }
+
+    /// Renames the flushed copy over the original. `rename(2)` replaces atomically, so the name
+    /// holds the original or the new file at every instant. If it reports a failure, what is on
+    /// disk decides: the new file at the name is a swap made; the original at the name is a swap
+    /// not made (the copy is removed); no file at the name is a replace that failed part way, so
+    /// the new file is renamed in once more, and if that fails too it is left where it is.
+    private static func put(_ copy: URL, at url: URL, swap: (URL, URL) -> Int32) throws {
+        var info = stat()
+        guard lstat(copy.path, &info) == 0 else { throw posix(errno) }
+        let copyID = (info.st_dev, info.st_ino)
+        let code = swap(copy, url)
+        if code == 0 { return }
+        let why = posix(code).localizedDescription
+        var now = stat()
+        if lstat(url.path, &now) == 0 {
+            if (now.st_dev, now.st_ino) == copyID { return }
+            if !discard(copy) { throw SafeUpdateError.cleanupFailed(copy.path, after: why) }
+            throw SafeUpdateError.swapFailed(url.lastPathComponent, reason: why)
+        }
+        guard lstat(copy.path, &now) == 0 else { throw SafeUpdateError.swapUncertain(copy.path, reason: why) }
+        if swap(copy, url) == 0 { return }
+        throw SafeUpdateError.swapUncertain(copy.path, reason: why)
+    }
+
+    private static func posix(_ code: Int32) -> POSIXError { POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
 
     /// Throws unless `url` is a regular file (not a link, folder or package) that is not
     /// locked, in a folder that can be written: what replacing it needs.

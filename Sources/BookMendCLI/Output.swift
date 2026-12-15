@@ -130,6 +130,9 @@ func reason(_ error: Error) -> String {
         case .notARegularFile(let why): return "not changed: \(why)"
         case .locked(let why): return "not changed: \(why)"
         case .cleanupFailed(let path, let after): return "a working copy could not be removed: \(path) (\(after))"
+        case .swapFailed(_, let why): return "not changed: the mended copy could not take the file's place (\(why))"
+        case .swapUncertain(let path, let why):
+            return "the swap failed part way (\(why)): the mended file, complete and checked, is at \(path)"
         }
     case let e as CocoaError:
         return e.localizedDescription

@@ -251,3 +251,85 @@ func physicalFootprint() -> Int {
     #expect(hash == "49bc20df15e412a64472421e13fe86ff1c5165e18b2afccf160d4dc19fe68a14")
     #expect(grew < 128 << 20, "the footprint grew by \(grew >> 20) MB while hashing 1 GiB")
 }
+
+// MARK: The swap
+
+private func realRename(_ a: URL, _ b: URL) -> Int32 { Darwin.rename(a.path, b.path) == 0 ? 0 : errno }
+private func realClone(_ a: URL, _ b: URL) -> Int32 { clonefile(a.path, b.path, 0) == 0 ? 0 : errno }
+
+@Test func aSwapThatFailsLeavesTheOriginalAndRemovesTheCopy() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.m4b")
+    try Data([1, 2, 3]).write(to: url)
+    #expect(throws: SafeUpdateError.swapFailed("a.m4b", reason: POSIXError(.EIO).localizedDescription)) {
+        try SafeUpdate.update(url, change: { try Data([9, 9]).write(to: $0) }, verify: { _ in },
+                              clone: realClone, swap: { _, _ in EIO })
+    }
+    #expect(try Data(contentsOf: url) == Data([1, 2, 3]))
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func aSwapThatReportsAFailureButWasMadeCountsAsMade() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.m4b")
+    try Data([1, 2, 3]).write(to: url)
+    try SafeUpdate.update(url, change: { try Data([9, 9]).write(to: $0) }, verify: { _ in },
+                          clone: realClone, swap: { a, b in _ = realRename(a, b); return EIO })
+    #expect(try Data(contentsOf: url) == Data([9, 9]))
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func aSwapThatTookTheOriginalAwayPutsTheNewFileAtItsName() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.m4b")
+    try Data([1, 2, 3]).write(to: url)
+    var calls = 0
+    // The first try moves the original away and fails, as a replace that is not atomic can.
+    try SafeUpdate.update(url, change: { try Data([9, 9]).write(to: $0) }, verify: { _ in }, clone: realClone,
+                          swap: { a, b in
+                              calls += 1
+                              if calls == 1 { unlink(b.path); return EIO }
+                              return realRename(a, b)
+                          })
+    #expect(calls == 2)
+    #expect(try Data(contentsOf: url) == Data([9, 9]))
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func aSwapThatCannotFinishLeavesTheNewFileAndSaysWhere() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.m4b")
+    try Data([1, 2, 3]).write(to: url)
+    do {
+        try SafeUpdate.update(url, change: { try Data([9, 9]).write(to: $0) }, verify: { _ in }, clone: realClone,
+                              swap: { _, b in unlink(b.path); return EIO })
+        Issue.record("the swap was reported as made")
+    } catch SafeUpdateError.swapUncertain(let path, _) {
+        // Nothing uncertain is deleted: the new file, whole, is where the error says.
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data([9, 9]))
+        #expect(URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL == dir.standardizedFileURL)
+    }
+}
+
+@Test func whereFilesCannotBeClonedAPlainCopyIsUsed() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.m4b")
+    let original = Data((0..<10_000).map { UInt8($0 % 253) })
+    try original.write(to: url)
+    try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: url.path)
+    #expect(setxattr(url.path, "com.example.tag", "hello", 5, 0, 0) == 0)
+    var seen = Data()
+    try SafeUpdate.update(url, change: { seen = try Data(contentsOf: $0) }, verify: { _ in },
+                          clone: { _, _ in ENOTSUP }, swap: realRename)
+    #expect(seen == original)
+    let perms = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+    #expect(perms == 0o640)
+    var value = [UInt8](repeating: 0, count: 16)
+    #expect(getxattr(url.path, "com.example.tag", &value, 16, 0, 0) == 5)
+    #expect(try hidden(in: dir).isEmpty)
+}
