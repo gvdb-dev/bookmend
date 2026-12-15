@@ -9,6 +9,7 @@ public enum DecodeResult: Equatable {
 
 public enum DecodeError: Error, Equatable {
     case converter(OSStatus)
+    case invalidChannels(Int)
 }
 
 /// Decodes one compressed packet at a time, so damage can be placed to the packet.
@@ -17,9 +18,14 @@ public final class PacketDecoder {
     private final class Feed {
         var bytes: UnsafeMutableRawPointer?
         var size = 0
-        var description = AudioStreamPacketDescription()
+        /// Owned storage for the packet description handed to the converter.
+        let description = UnsafeMutablePointer<AudioStreamPacketDescription>.allocate(capacity: 1)
         var delivered = false
-        deinit { bytes?.deallocate() }
+        init() { description.initialize(to: AudioStreamPacketDescription()) }
+        deinit {
+            bytes?.deallocate()
+            description.deallocate()
+        }
     }
 
     /// Returned by the input callback on its second call, so the fill call ends.
@@ -29,26 +35,46 @@ public final class PacketDecoder {
     private let channels: Int
     private let maxFrames: Int
     private let feed = Feed()
+    /// True once any packet has decoded with output. Kept across resets: a reset after
+    /// damage must not stop the swallowed packets that follow from being flagged.
+    private var producing = false
 
     public convenience init(aac: AACConfig) throws {
+        guard aac.channels > 0 else { throw DecodeError.invalidChannels(aac.channels) }
+        let format: AudioFormatID
+        let frames: UInt32
+        var outChannels = aac.channels
+        switch aac.objectType {
+        case 5:
+            format = kAudioFormatMPEG4AAC_HE
+            frames = 2048
+        case 29:
+            // Parametric stereo: the ASC says one channel, the output is two.
+            format = kAudioFormatMPEG4AAC_HE_V2
+            frames = 2048
+            outChannels = 2
+        default:
+            format = kAudioFormatMPEG4AAC
+            frames = 1024
+        }
         var input = AudioStreamBasicDescription(
-            mSampleRate: Float64(aac.sampleRate), mFormatID: kAudioFormatMPEG4AAC, mFormatFlags: 0,
-            mBytesPerPacket: 0, mFramesPerPacket: 1024, mBytesPerFrame: 0,
+            mSampleRate: Float64(aac.sampleRate), mFormatID: format, mFormatFlags: 0,
+            mBytesPerPacket: 0, mFramesPerPacket: frames, mBytesPerFrame: 0,
             mChannelsPerFrame: UInt32(aac.channels), mBitsPerChannel: 0, mReserved: 0)
-        // HE-AAC decodes to 2048 frames per packet.
-        try self.init(input: &input, cookie: aac.cookie, maxFrames: 2048)
+        // Room for 2048 frames in every case (HE-AAC output per packet).
+        try self.init(input: &input, outChannels: outChannels, cookie: aac.cookie, maxFrames: 2048)
     }
 
     public convenience init(mp3SampleRate: Int, channels: Int) throws {
+        guard channels > 0 else { throw DecodeError.invalidChannels(channels) }
         var input = AudioStreamBasicDescription(
             mSampleRate: Float64(mp3SampleRate), mFormatID: kAudioFormatMPEGLayer3, mFormatFlags: 0,
             mBytesPerPacket: 0, mFramesPerPacket: 1152, mBytesPerFrame: 0,
             mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 0, mReserved: 0)
-        try self.init(input: &input, cookie: nil, maxFrames: 1152)
+        try self.init(input: &input, outChannels: channels, cookie: nil, maxFrames: 1152)
     }
 
-    private init(input: inout AudioStreamBasicDescription, cookie: Data?, maxFrames: Int) throws {
-        let channels = Int(input.mChannelsPerFrame)
+    private init(input: inout AudioStreamBasicDescription, outChannels channels: Int, cookie: Data?, maxFrames: Int) throws {
         var output = AudioStreamBasicDescription(
             mSampleRate: input.mSampleRate, mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
@@ -95,7 +121,7 @@ public final class PacketDecoder {
         if let converter { AudioConverterDispose(converter) }
     }
 
-    /// Decodes one packet. After `.damaged` call `reset()` before the next packet.
+    /// Decodes one packet. The decoder resets itself after `.damaged`.
     public func decode(_ packet: Data) -> DecodeResult {
         guard let converter else { return .damaged(kAudioConverterErr_InvalidInputSize) }
         feed.bytes?.deallocate()
@@ -103,8 +129,8 @@ public final class PacketDecoder {
         packet.copyBytes(to: buf.assumingMemoryBound(to: UInt8.self), count: packet.count)
         feed.bytes = buf
         feed.size = packet.count
-        feed.description = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0,
-                                                        mDataByteSize: UInt32(packet.count))
+        feed.description.pointee = AudioStreamPacketDescription(
+            mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(packet.count))
         feed.delivered = false
 
         let capacity = maxFrames * channels * 2
@@ -126,7 +152,7 @@ public final class PacketDecoder {
             data.pointee.mBuffers.mData = feed.bytes
             count.pointee = 1
             if let descriptions {
-                withUnsafeMutablePointer(to: &feed.description) { descriptions.pointee = $0 }
+                descriptions.pointee = feed.description
             }
             return noErr
         }, Unmanaged.passUnretained(feed).toOpaque(), &frames, &list, nil)
@@ -135,9 +161,13 @@ public final class PacketDecoder {
             reset()
             return .damaged(status)
         }
-        // A good packet always yields sound. A damaged one can be swallowed without
-        // an error and without output (seen with 0xFF filler), which is damage too.
-        guard frames > 0 else {
+        // Once the decoder is producing sound, a good packet always yields some. A
+        // damaged one can be swallowed without an error and without output (seen
+        // with 0xFF filler), which is damage too. Before the first output ever, no
+        // output is normal (priming), so it is not flagged.
+        if frames > 0 {
+            producing = true
+        } else if producing {
             reset()
             return .damaged(kAudioCodecBadDataError)
         }
