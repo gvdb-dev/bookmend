@@ -41,6 +41,7 @@ private func cleanTrash(of folder: URL) {
     let file = folder.appendingPathComponent(".bookmend-parts-undo.json")
     guard let data = try? Data(contentsOf: file), let record = try? JSONDecoder().decode(PartsUndoFile.self, from: data) else { return }
     removeFromTrash(record.trashed.compactMap { $0.trashURL.flatMap { URL(string: $0) } })
+    removeFromTrash(record.trashed.compactMap { $0.sidecarTrashURL.flatMap { URL(string: $0) } })
 }
 
 private struct Injected: Error {}
@@ -656,4 +657,98 @@ private struct Injected: Error {}
     #expect(try Data(contentsOf: dir.appendingPathComponent("B.mp3")) == theirs)
     let after = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: out.undoFile!))
     #expect(after.renames.map(\.from) == ["B.mp3"])
+}
+
+// MARK: Undo files that belong to single files
+
+private func sidecar(_ dir: URL, _ name: String, _ text: String) throws {
+    try Data(text.utf8).write(to: dir.appendingPathComponent(name + ".bookmend-undo.json"))
+}
+
+private func text(_ dir: URL, _ name: String) -> String? {
+    (try? Data(contentsOf: dir.appendingPathComponent(name))).map { String(decoding: $0, as: UTF8.self) }
+}
+
+@Test func aKeptOriginalIsNotAPart() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "B.mp3", frames: 11, track: "1")
+    try mp3(dir, "A.mp3", frames: 12, track: "2")
+    // The original a re-encode of B left beside it, and an undo file: neither is a part.
+    try mp3(dir, "B.before-bookmend.mp3", frames: 11, track: "1")
+    try sidecar(dir, "A.mp3", "a")
+    #expect(try Parts.files(in: dir).map(\.lastPathComponent) == ["A.mp3", "B.mp3"])
+    #expect(try Parts.findings(in: dir).isEmpty == false)  // wrong order only: no repeated part
+    #expect(try Parts.findings(in: dir).map(\.fault) == [.partsOrder])
+    let out = try Mender.mendParts(in: dir, order: .tracks, dryRun: false)
+    #expect(out.trashed.isEmpty)
+    #expect(try names(dir).contains("B.before-bookmend.mp3"))
+    #expect(!out.renames.contains { $0.from.contains("before-bookmend") })
+}
+
+@Test func undoFilesFollowTheirPartsAndComeBack() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "Chapter B.mp3", frames: 11, track: "1")
+    try mp3(dir, "Chapter A.mp3", frames: 12, track: "2")
+    try sidecar(dir, "Chapter A.mp3", "undo of A")
+    try mend(dir)
+    #expect(try names(dir) == ["1 - Chapter B.mp3", "2 - Chapter A.mp3", "2 - Chapter A.mp3.bookmend-undo.json"])
+    #expect(text(dir, "2 - Chapter A.mp3.bookmend-undo.json") == "undo of A")
+    try Mender.unmendParts(in: dir)
+    #expect(try names(dir) == ["Chapter A.mp3", "Chapter A.mp3.bookmend-undo.json", "Chapter B.mp3"])
+    #expect(text(dir, "Chapter A.mp3.bookmend-undo.json") == "undo of A")
+}
+
+private func mend(_ dir: URL) throws { _ = try Mender.mendParts(in: dir, order: .tracks, dryRun: false) }
+
+@Test func undoFilesFollowTheirPartsThroughACycleAndAnInterruption() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "1 - B.mp3", frames: 11, track: "2")
+    try mp3(dir, "2 - A.mp3", frames: 12, track: "1")
+    try sidecar(dir, "1 - B.mp3", "b")
+    try sidecar(dir, "2 - A.mp3", "a")
+    try mend(dir)
+    #expect(text(dir, "2 - B.mp3.bookmend-undo.json") == "b")
+    #expect(text(dir, "1 - A.mp3.bookmend-undo.json") == "a")
+    try Mender.unmendParts(in: dir)
+    #expect(text(dir, "1 - B.mp3.bookmend-undo.json") == "b")
+    #expect(text(dir, "2 - A.mp3.bookmend-undo.json") == "a")
+
+    #expect(throws: PartsInterrupted.self) {
+        try Mender.mendParts(in: dir, order: .tracks, dryRun: false) { if $0 == .beforeFinal(1) { throw PartsInterrupted() } }
+    }
+    try Mender.unmendParts(in: dir)
+    #expect(try names(dir) == ["1 - B.mp3", "1 - B.mp3.bookmend-undo.json", "2 - A.mp3", "2 - A.mp3.bookmend-undo.json"])
+    #expect(text(dir, "1 - B.mp3.bookmend-undo.json") == "b")
+    #expect(text(dir, "2 - A.mp3.bookmend-undo.json") == "a")
+}
+
+@Test func aTakenUndoFileNameRefusesBeforeAnythingMoves() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "B.mp3", frames: 11)
+    try mp3(dir, "C.mp3", frames: 12)
+    try sidecar(dir, "C.mp3", "c")
+    try Data("x".utf8).write(to: dir.appendingPathComponent("2 - C.mp3.bookmend-undo.json"))
+    let before = try names(dir)
+    #expect(throws: PartsError.nameTaken("2 - C.mp3.bookmend-undo.json")) { try Mender.mendParts(in: dir, order: .names, dryRun: false) }
+    #expect(try names(dir) == before)
+}
+
+@Test func aTrashedCopyTakesItsUndoFileAndGetsItBack() throws {
+    let dir = try makeFolder()
+    defer { cleanTrash(of: dir); try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "01 a.mp3", frames: 30, track: "1")
+    try mp3(dir, "02 b.mp3", frames: 40, track: "2")
+    try mp3(dir, "03 b again.mp3", frames: 40, track: "2")
+    try sidecar(dir, "03 b again.mp3", "copy")
+    let out = try Mender.mendParts(in: dir, order: .tracks, dryRun: false)
+    #expect(!(try names(dir).contains("03 b again.mp3.bookmend-undo.json")))
+    let undo = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: out.undoFile!))
+    #expect(undo.trashed.first?.sidecarTrashURL != nil)
+    let notes = try Mender.unmendParts(in: dir)
+    #expect(notes.isEmpty)
+    #expect(text(dir, "03 b again.mp3.bookmend-undo.json") == "copy")
 }

@@ -144,8 +144,11 @@ private func undoURL(_ url: URL) -> URL {
     let original = try Data(contentsOf: url)
     let first = run(["mend", url.path])
     #expect(first.code == 0)
-    #expect(first.lines.count == 1)
-    #expect(first.lines[0].hasPrefix("\(url.path): "))
+    // The damage that was found, then what was done about it.
+    #expect(first.lines.count == 2)
+    #expect(first.lines.allSatisfy { $0.hasPrefix("\(url.path): ") })
+    #expect(first.lines[0].contains("Sound damaged"))
+    #expect(first.lines[1].contains("replaced the damaged sound"))
     #expect(FileManager.default.fileExists(atPath: undoURL(url).path))
     #expect(try Data(contentsOf: url) != original)
 
@@ -198,7 +201,7 @@ private func undoURL(_ url: URL) -> URL {
     let before = try Data(contentsOf: url)
     let r = run(["mend", url.path, "--dry-run"])
     #expect(r.code == 1)
-    #expect(r.lines.first?.contains("would") == true)
+    #expect(r.lines.contains { $0.contains("would replace the damaged sound") })
     #expect(try Data(contentsOf: url) == before)
     #expect(!FileManager.default.fileExists(atPath: undoURL(url).path))
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).count == 1)
@@ -267,4 +270,112 @@ private func undoURL(_ url: URL) -> URL {
     #expect(again.0 == 0 && again.1.isEmpty)
     #expect(try Data(contentsOf: undoURL(url)) == undoBytes)
     #expect(try exec(["listen", url.path]).0 == 0)
+}
+
+@Test func listenReportsAFileThatIsNotHandledInsteadOfFailing() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let source = dir.appendingPathComponent("plain.m4a")
+    let url = dir.appendingPathComponent("fragmented.m4a")
+    try Fixtures.makeAAC(at: source, seconds: 5)
+    try MP4Surgery.appendMoof(from: source, to: url)
+    try FileManager.default.removeItem(at: source)
+    let r = run(["listen", url.path, "--json"])
+    #expect(r.code == 1)
+    let parsed = try #require(try JSONSerialization.jsonObject(with: Data(r.out.utf8)) as? [[String: Any]])
+    #expect(parsed.count == 1)
+    let faults = (parsed[0]["findings"] as? [[String: Any]])?.map { $0["fault"] as? String }
+    #expect(faults == ["notHandled"])
+    #expect(run(["listen", url.path]).lines.count == 1)
+    let mended = run(["mend", url.path])
+    #expect(mended.code == 1 && mended.out.contains("not mended"))
+}
+
+@Test func anUnreadableFileAndAFaultyOneExitTwoAndTheRunGoesOn() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let odd = dir.appendingPathComponent("odd.m4a")
+    try Fixtures.makeAAC(at: odd, seconds: 5)
+    try Fixtures.moveIndexToEnd(odd)
+    let broken = dir.appendingPathComponent("broken.m4a")
+    try Data("not an mp4 at all".utf8).write(to: broken)
+    let r = run(["check", broken.path, odd.path, "--json"])
+    #expect(r.code == 2)
+    #expect(r.err.contains("broken.m4a: "))
+    let parsed = try #require(try JSONSerialization.jsonObject(with: Data(r.out.utf8)) as? [[String: Any]])
+    #expect(parsed.map { $0["file"] as? String } == [odd.path])
+}
+
+@Test func dryRunListsThePlannedChapters() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 30)
+    try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D")])
+    try Fixtures.addNeroChapters(url, [(0, "Alpha"), (10, "Beta"), (20, "Gamma")])
+    let before = try Data(contentsOf: url)
+    let r = run(["mend", url.path, "--dry-run", "--only", "chapters"])
+    #expect(r.code == 1)
+    #expect(r.out.contains("the chapters would be:"))
+    #expect(r.out.contains("0:00:10  Beta"))
+    #expect(r.out.contains("0:00:20  Gamma"))
+    #expect(try Data(contentsOf: url) == before)
+}
+
+@Test func unmendWorksOnAPartAfterTheFolderWasMended() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let a = dir.appendingPathComponent("a.m4a")
+    let b = dir.appendingPathComponent("b.m4a")
+    for (url, track, seconds) in [(a, 2, 30.0), (b, 1, 20.0)] {
+        try Fixtures.makeAAC(at: url, seconds: seconds)
+        try Fixtures.setMP4TrackNumbers(url, track: track, total: 2)
+    }
+    try Fixtures.corrupt(a, packets: 200..<210)
+    let damagedBytes = try Data(contentsOf: a)
+    #expect(run(["mend", dir.path, "--order", "tracks"]).code == 0)
+    let renamed = dir.appendingPathComponent("2 - a.m4a")
+    #expect(FileManager.default.fileExists(atPath: renamed.path))
+    #expect(FileManager.default.fileExists(atPath: undoURL(renamed).path))
+    #expect(!FileManager.default.fileExists(atPath: undoURL(a).path))
+    let r = run(["unmend", renamed.path])
+    #expect(r.code == 0)
+    // The mended sound is back to the damaged bytes the file had before.
+    #expect(try SafeUpdate.sha256(of: renamed) == (try { () -> String in
+        let t = dir.appendingPathComponent("copy.m4a"); try damagedBytes.write(to: t); defer { try? FileManager.default.removeItem(at: t) }
+        return try SafeUpdate.sha256(of: t) }()))
+    // And folder unmend puts the names back.
+    #expect(run(["unmend", dir.path]).code == 0)
+    #expect(FileManager.default.fileExists(atPath: a.path))
+}
+
+@Test func aStopRequestAbandonsTheRunWithExit130() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = try damaged(in: dir)
+    let before = try Data(contentsOf: url)
+    let capture = Capture()
+    var console = capture.console
+    console.isCancelled = { true }
+    #expect(bookmend(arguments: ["mend", url.path], console: console) == 130)
+    #expect(try Data(contentsOf: url) == before)
+    #expect(!FileManager.default.fileExists(atPath: undoURL(url).path))
+}
+
+@Test func optionsCanEndAndFlagsTakeNoValueUnlessTheyShould() throws {
+    guard case .run(let o) = parseArguments(["check", "--", "--odd name.m4a"]) else { Issue.record("expected a run"); return }
+    #expect(o.paths == ["--odd name.m4a"])
+    for args in [["check", "a", "--json=yes"], ["mend", "a", "--dry-run=1"], ["mend", "a", "--allow-reencode=x"]] {
+        guard case .usage = parseArguments(args) else { Issue.record("not a usage error: \(args)"); continue }
+    }
+}
+
+@Test func theSameFileGivenTwiceIsDoneOnce() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("odd.m4a")
+    try Fixtures.makeAAC(at: url, seconds: 5)
+    try Fixtures.moveIndexToEnd(url)
+    let r = run(["check", url.path, dir.path, dir.path + "/../" + dir.lastPathComponent + "/odd.m4a"])
+    #expect(r.lines.count == 1)
 }

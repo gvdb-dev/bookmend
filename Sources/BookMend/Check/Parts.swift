@@ -32,13 +32,14 @@ public enum Parts {
 
     // MARK: Listing
 
-    /// The audio files directly in the folder, in natural order of name. Hidden files and
-    /// subfolders are left out.
+    /// The audio files directly in the folder, in natural order of name. Hidden files,
+    /// subfolders, and originals kept by a re-encode (`*.before-bookmend.*`) are left out.
     static func files(in folder: URL) throws -> [URL] {
         let urls = try FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
         return urls
             .filter { extensions.contains($0.pathExtension.lowercased()) }
+            .filter { !$0.lastPathComponent.contains(".before-bookmend.") }  // an original kept by a re-encode
             .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
             .sorted { naturalLess($0.lastPathComponent, $1.lastPathComponent) }
     }

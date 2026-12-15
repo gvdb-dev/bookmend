@@ -44,7 +44,16 @@ func parseArguments(_ arguments: [String]) -> ParseResult {
         return next
     }
 
+    var optionsEnded = false
     while let arg = args.popFirst() {
+        if optionsEnded {
+            if command == nil {
+                guard let c = Command(rawValue: arg) else { return .usage("unknown command \"\(arg)\"") }
+                command = c
+            } else { paths.append(arg) }
+            continue
+        }
+        if arg == "--" { optionsEnded = true; continue }
         if arg == "-h" || arg == "--help" { return .help }
         if arg == "--version" { return .version }
         if arg.hasPrefix("-") && arg != "-" {
@@ -56,6 +65,7 @@ func parseArguments(_ arguments: [String]) -> ParseResult {
             }
             switch name {
             case "--json":
+                if inline != nil { return .usage("--json takes no value") }
                 json = true
             case "--dry-run", "--allow-reencode":
                 if inline != nil { return .usage("\(name) takes no value") }

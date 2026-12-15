@@ -51,10 +51,10 @@ struct UnmendReport: Codable, Equatable {
     var note: String?
 }
 
-func jsonText<T: Encodable>(_ value: T) -> String {
+func jsonText<T: Encodable>(_ value: T) -> String? {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
-    guard let data = try? encoder.encode(value) else { return "[]\n" }
+    guard let data = try? encoder.encode(value) else { return nil }
     return String(decoding: data, as: UTF8.self) + "\n"
 }
 

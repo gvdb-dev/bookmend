@@ -51,21 +51,37 @@ final class Runner {
         raise(2)
     }
 
+    /// Set when the user has asked to stop: the file in hand was left alone and the rest is skipped.
+    var stopped = false
+
+    /// Runs `body` on each item, unless the user has asked to stop.
+    func each(_ items: [Item], _ body: (Item) -> Void) {
+        for item in items {
+            if stopped || console.isCancelled() { stopped = true; return }
+            body(item)
+        }
+    }
+
     func run() -> Int32 {
         if options.command == .unmend { unmend() } else {
             let found = walk(options.paths)
             for p in found.problems { problem(p.path, p.reason) }
             switch options.command {
-            case .check: for item in found.files { check(item) }; for book in found.books { checkBook(book) }
-            case .listen: for item in found.files { listen(item) }; for book in found.books { checkBook(book) }
-            case .mend: for item in found.files { mend(item) }; for book in found.books { mendBook(book) }
+            case .check: each(found.files, check); each(found.books, checkBook)
+            case .listen: each(found.files, listen); each(found.books, checkBook)
+            case .mend: each(found.files, mend); each(found.books, mendBook)
             case .unmend: break
             }
         }
+        if stopped || console.isCancelled() { stopped = true }
         if options.json {
-            console.out(options.command == .unmend ? jsonText(unmendReports) : jsonText(reports))
+            let text = options.command == .unmend ? jsonText(unmendReports) : jsonText(reports)
+            if let text { console.out(text) } else {
+                console.err("bookmend: the result could not be written as JSON\n")
+                raise(2)
+            }
         }
-        return exitCode
+        return stopped ? 130 : exitCode
     }
 
     // MARK: check and listen
@@ -81,9 +97,17 @@ final class Runner {
         let heard: ListenResult
         do {
             quick = try QuickCheck.findings(for: item.url)
+            // A file that is not handled is reported as the quick check found it, and not listened to.
+            if quick.contains(where: { $0.fault == .notHandled }) { return report(item.display, quick) }
             heard = try listenThrough(item)
         } catch { return problem(item.display, reason(error)) }
-        report(item.display, quick + heard.findings.filter { f in !quick.contains { $0.fault == f.fault } })
+        if !heard.completed { stopped = true; return }
+        report(item.display, merged(quick, heard))
+    }
+
+    /// The quick findings, then what the listen-through found that they did not already say.
+    func merged(_ quick: [Finding], _ heard: ListenResult) -> [Finding] {
+        quick + heard.findings.filter { f in !quick.contains { $0.fault == f.fault } }
     }
 
     func checkBook(_ book: Item) {
@@ -98,7 +122,8 @@ final class Runner {
 
     /// The listen-through at full pace, with a progress line on standard error when it is a terminal.
     func listenThrough(_ item: Item) throws -> ListenResult {
-        guard console.errIsTTY else { return try ListenThrough.findings(for: item.url) }
+        let cancelled = { self.console.isCancelled() }
+        guard console.errIsTTY else { return try ListenThrough.findings(for: item.url, isCancelled: cancelled) }
         var last = -1
         let result = try ListenThrough.findings(for: item.url, progress: { fraction in
             let percent = Int(min(1, max(0, fraction)) * 100)
@@ -106,8 +131,8 @@ final class Runner {
                 last = percent
                 console.err("\r\(item.display): listening \(percent)%")
             }
-        })
-        if last >= 0 { console.err("\r\u{1B}[K") }
+        }, isCancelled: cancelled)
+        if last >= 0 { console.err(result.completed ? "\r\u{1B}[K" : "\n") }
         return result
     }
 
@@ -116,30 +141,53 @@ final class Runner {
     /// The mends for a single file: parts belong to the folder.
     var fileMends: Set<Mend> { options.mends.subtracting([.parts]) }
 
+    /// The faults the selected mends can mend.
+    private func faultsBeingMended(in findings: [Finding]) -> [Fault] {
+        var wanted = Set<Fault>()
+        for m in fileMends {
+            switch m {
+            case .silence: wanted.insert(.soundDamaged)
+            case .index: wanted.insert(.indexAtEnd)
+            case .length: wanted.insert(.wrongLength)
+            case .chapters: wanted.formUnion([.chaptersDisagree, .chaptersBroken])
+            case .reencode: wanted.insert(.mixedFormats)
+            case .parts: break
+            }
+        }
+        var out: [Fault] = []
+        for f in findings where wanted.contains(f.fault) && !out.contains(f.fault) { out.append(f.fault) }
+        return out.isEmpty ? [findings.first?.fault ?? .notHandled] : out
+    }
+
     func mend(_ item: Item) {
         let name = item.display
-        let findings: [Finding]
-        do { findings = try QuickCheck.findings(for: item.url) } catch { return problem(name, reason(error)) }
+        let quick: [Finding]
+        do { quick = try QuickCheck.findings(for: item.url) } catch { return problem(name, reason(error)) }
+
+        if let notHandled = quick.first(where: { $0.fault == .notHandled }) {
+            let why = notHandled.detail ?? "this file is not handled"
+            reports.append(FileReport(file: name, findings: quick, refused: [Refusal(fault: .notHandled, reason: why)]))
+            say("\(name): not mended: \(label(.notHandled)): \(why)")
+            return raise(1)
+        }
+        guard !fileMends.isEmpty else { return reports.append(FileReport(file: name, findings: quick)) }
+
+        let heard: ListenResult?
+        do { heard = fileMends.contains(.silence) ? try listenThrough(item) : nil } catch { return problem(name, reason(error)) }
+        if let heard, !heard.completed { stopped = true; return }
+        let findings = heard.map { merged(quick, $0) } ?? quick
         var result = FileReport(file: name, findings: findings)
         defer { reports.append(result); if !result.refused.isEmpty { raise(1) } }
-
-        if let notHandled = findings.first(where: { $0.fault == .notHandled }) {
-            let why = notHandled.detail ?? "this file is not handled"
-            result.refused.append(Refusal(fault: .notHandled, reason: why))
-            say("\(name): not mended: \(label(.notHandled)): \(why)")
-            return
-        }
-        guard !fileMends.isEmpty else { return }
+        for f in findings { say(line(name, f)) }
 
         do {
-            let heard = fileMends.contains(.silence) ? try listenThrough(item) : nil
             let undoFile = undoFileURL(for: item.url)
             if FileManager.default.fileExists(atPath: undoFile.path) {
                 // An earlier mend is still undoable: only refuse when this one would change the file.
                 let probe = try Mender.mend(item.url, only: fileMends, dryRun: true, listen: heard)
-                guard let fault = probe.mended.first ?? probe.refused.first?.0 else { return }
+                guard probe.mended.first != nil || probe.refused.first != nil else { return }
                 let why = "an earlier mend can be undone first: bookmend unmend \(name)"
-                result.refused.append(Refusal(fault: fault, reason: why))
+                for fault in probe.mended + probe.refused.map(\.0) { result.refused.append(Refusal(fault: fault, reason: why)) }
                 say("\(name): not mended: \(why)")
                 return
             }
@@ -157,28 +205,32 @@ final class Runner {
                 if !outcome.mended.isEmpty { raise(1) }
             }
             if let kept = outcome.kept { say("\(name): the original is kept at \(kept.path)") }
-            if let record = outcome.undo {
-                do {
-                    let encoder = JSONEncoder()
-                    encoder.outputFormatting = [.sortedKeys]
-                    try encoder.encode(record).write(to: undoFile, options: .atomic)
-                } catch {
-                    let why = "mended, but the undo file could not be written (\(reason(error)))"
-                    result.refused.append(Refusal(fault: outcome.mended.first ?? .notHandled, reason: why))
-                    say("\(name): \(why)")
-                }
-            }
+            if let record = outcome.undo { writeUndo(record, to: undoFile, name: name) }
         } catch let error as SafeUpdateError {
-            refuse(&result, name, reason(error))
+            refuse(&result, name, reason(error), faultsBeingMended(in: findings))
         } catch let error as Reencode.Refused {
-            refuse(&result, name, reason(error))
+            refuse(&result, name, reason(error), faultsBeingMended(in: findings))
         } catch {
             problem(name, reason(error))
         }
     }
 
-    private func refuse(_ result: inout FileReport, _ name: String, _ why: String) {
-        result.refused.append(Refusal(fault: result.findings.first?.fault ?? .notHandled, reason: why))
+    /// Writes the undo file. When that fails the file is already mended: the record goes to
+    /// standard error so it is not lost, and the run says it cannot be undone automatically.
+    private func writeUndo(_ record: UndoRecord, to file: URL, name: String) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        do {
+            try encoder.encode(record).write(to: file, options: .atomic)
+        } catch {
+            console.err("\(name): mended, but the undo file could not be written (\(reason(error))), so the mend cannot be undone automatically. The record follows:\n")
+            if let data = try? encoder.encode(record) { console.err(String(decoding: data, as: UTF8.self) + "\n") }
+            raise(1)
+        }
+    }
+
+    private func refuse(_ result: inout FileReport, _ name: String, _ why: String, _ faults: [Fault]) {
+        for fault in faults { result.refused.append(Refusal(fault: fault, reason: why)) }
         say("\(name): not mended: \(why)")
     }
 
@@ -237,7 +289,7 @@ final class Runner {
         }
         let second = walk(options.paths)
         let given = Set(options.paths)
-        for item in second.files { unmendFile(item, explicit: given.contains(item.display)) }
+        each(second.files) { unmendFile($0, explicit: given.contains($0.display)) }
     }
 
     private func unmendFolder(_ folder: Item) {
@@ -249,7 +301,7 @@ final class Runner {
                 unmendReports.append(UnmendReport(file: name, unmended: true, note: nil))
             } else {
                 for s in stuck { say("\(name): \(s)") }
-                unmendReports.append(UnmendReport(file: name, unmended: true, note: stuck.joined(separator: "; ")))
+                unmendReports.append(UnmendReport(file: name, unmended: false, note: stuck.joined(separator: "; ")))
                 raise(1)
             }
         } catch {
@@ -271,7 +323,11 @@ final class Runner {
         guard fm.fileExists(atPath: undoFile.path) else {
             let kept = Reencode.keptURL(for: item.url)
             if fm.fileExists(atPath: kept.path) {
-                refuse("it was re-encoded, so there is no undo file; the original is at \(kept.path) and nothing was changed")
+                let note = "it was re-encoded, so there is no undo file; the original is at \(kept.path) and nothing was changed"
+                if explicit { refuse(note) } else {
+                    say("\(name): \(note)")
+                    unmendReports.append(UnmendReport(file: name, unmended: false, note: note))
+                }
             } else if explicit {
                 say("\(name): nothing to undo")
                 unmendReports.append(UnmendReport(file: name, unmended: false, note: "nothing to undo"))

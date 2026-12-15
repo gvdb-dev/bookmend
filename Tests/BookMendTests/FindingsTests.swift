@@ -39,3 +39,22 @@ import BookMendFixtures
     }
     #expect(types == ["ftyp", "moov", "free"])
 }
+
+@Test func findingEncodesAStableShapeAndRoundTrips() throws {
+    let span = Span(start: 1, end: 2.5, packets: 3..<9)
+    let damaged = Finding(fault: .soundDamaged, detail: nil, spans: [span])
+    let plain = Finding(fault: .indexAtEnd, detail: "x", spans: [])
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    for f in [damaged, plain] {
+        let data = try encoder.encode(f)
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(Set(object.keys) == ["fault", "detail", "spans", "severity"])
+        #expect(try JSONDecoder().decode(Finding.self, from: data) == f)
+    }
+    let object = try #require(try JSONSerialization.jsonObject(with: encoder.encode(damaged)) as? [String: Any])
+    #expect(object["severity"] as? String == "fewWords")
+    #expect(object["detail"] is NSNull)
+    let other = try #require(try JSONSerialization.jsonObject(with: encoder.encode(plain)) as? [String: Any])
+    #expect(other["severity"] is NSNull)
+}

@@ -56,13 +56,20 @@ public enum PartsError: Error, Equatable, LocalizedError {
 /// The journal in `.bookmend-parts-undo.json`. It is written before the first change and says
 /// where every file can be: the undo works from any point, even after an interruption.
 struct PartsUndoFile: Codable, Equatable {
-    struct Rename: Codable, Equatable { var from: String; var temp: String; var to: String }
+    struct Rename: Codable, Equatable {
+        var from: String; var temp: String; var to: String
+        /// The part had a `<name>.bookmend-undo.json` beside it, which moves with it.
+        var sidecar: Bool?
+    }
     /// `trashURL` is nil until the file has been moved to the Trash.
     struct Trashed: Codable, Equatable {
         var name: String
         var trashURL: String?
         /// Set when the file was moved to the Trash but the system did not say where.
         var note: String?
+        /// The file had an undo file beside it, which went to the Trash too.
+        var sidecar: Bool?
+        var sidecarTrashURL: String?
     }
     /// planned: nothing moved. toTemp: files are at their old or temporary names.
     /// toFinal: files are at their temporary or final names.
@@ -86,6 +93,8 @@ struct PartsInterrupted: Error {}
 
 extension Mender {
     static let partsUndoName = ".bookmend-parts-undo.json"
+    /// The undo file a mend of one file writes beside it. It follows the file when it is renamed.
+    static let sidecarSuffix = ".bookmend-undo.json"
 
     /// Puts the parts of a book in order by renaming them `NN - name`, and sends the extra
     /// copies of parts that appear twice to the Trash. Missing parts and mixed formats are not
@@ -125,9 +134,16 @@ extension Mender {
 
         // A final name may only be taken by a part (it is renamed too, or is a copy that goes).
         let partNames = Set(parts.map { $0.name.lowercased() })
+        let sidecarNames = Set(parts.map { ($0.name + sidecarSuffix).lowercased() })
         let everything = try fm.contentsOfDirectory(atPath: folder.path)
-        let others = Set(everything.filter { !partNames.contains($0.lowercased()) }.map { $0.lowercased() })
+        let others = Set(everything.filter { !partNames.contains($0.lowercased()) && !sidecarNames.contains($0.lowercased()) }
+            .map { $0.lowercased() })
+        func hasSidecar(_ name: String) -> Bool { fm.fileExists(atPath: folder.appendingPathComponent(name + sidecarSuffix).path) }
         for r in renames where others.contains(r.to.lowercased()) { throw PartsError.nameTaken(r.to) }
+        // A part's undo file moves with it, so its new name must be free too.
+        for r in renames where hasSidecar(r.from) && others.contains((r.to + sidecarSuffix).lowercased()) {
+            throw PartsError.nameTaken(r.to + sidecarSuffix)
+        }
 
         if dryRun { return PartsOutcome(renames: renames, trashed: extras) }
         if renames.isEmpty && extras.isEmpty { return PartsOutcome() }
@@ -146,8 +162,8 @@ extension Mender {
         var record = PartsUndoFile(
             tempID: id,
             phase: .planned,
-            renames: renames.map { .init(from: $0.from, temp: temp($0.from, id), to: $0.to) },
-            trashed: extras.map { .init(name: $0, trashURL: nil) })
+            renames: renames.map { .init(from: $0.from, temp: temp($0.from, id), to: $0.to, sidecar: hasSidecar($0.from) ? true : nil) },
+            trashed: extras.map { .init(name: $0, trashURL: nil, sidecar: hasSidecar($0) ? true : nil) })
         do { try write(record, to: undoURL) } catch {
             throw PartsError.failed("Nothing was changed: the undo file could not be written (\(Self.reason(error))).")
         }
@@ -160,12 +176,22 @@ extension Mender {
                 record.trashed[i].trashURL = (result as URL?)?.absoluteString
                 if record.trashed[i].trashURL == nil { record.trashed[i].note = "moved to the Trash, location unknown" }
                 try write(record, to: undoURL)
+                if record.trashed[i].sidecar == true {
+                    var side: NSURL?
+                    let source = folder.appendingPathComponent(record.trashed[i].name + sidecarSuffix)
+                    if fm.fileExists(atPath: source.path) {
+                        try fm.trashItem(at: source, resultingItemURL: &side)
+                        record.trashed[i].sidecarTrashURL = (side as URL?)?.absoluteString
+                        try write(record, to: undoURL)
+                    }
+                }
             }
             try hook?(.afterTrash)
             record.phase = .toTemp
             try write(record, to: undoURL)
             for r in record.renames {
                 try fm.moveItem(at: folder.appendingPathComponent(r.from), to: folder.appendingPathComponent(r.temp))
+                try moveSidecar(r.sidecar, r.from, r.temp, in: folder)
             }
             try hook?(.afterPhase1)
             record.phase = .toFinal
@@ -174,6 +200,7 @@ extension Mender {
                 try hook?(.beforeFinal(i))
                 if fm.fileExists(atPath: folder.appendingPathComponent(r.to).path) { throw PartsError.nameTaken(r.to) }
                 try fm.moveItem(at: folder.appendingPathComponent(r.temp), to: folder.appendingPathComponent(r.to))
+                try moveSidecar(r.sidecar, r.temp, r.to, in: folder)
             }
         } catch let interrupted as PartsInterrupted {
             throw interrupted
@@ -273,14 +300,14 @@ extension Mender {
         var atTemp = moving.filter(\.hidden)
         for m in moving where !m.hidden {
             let r = m.rename
-            do { try fm.moveItem(at: url(r.to), to: url(r.temp)); atTemp.append(m) } catch {
+            do { try fm.moveItem(at: url(r.to), to: url(r.temp)); try moveSidecar(r.sidecar, r.to, r.temp, in: folder); atTemp.append(m) } catch {
                 stranded.append("\(r.from) is at \(r.to) and should be at \(r.from) (\(reason(error)))")
                 remaining.renames.append(r)
             }
         }
         for m in atTemp {
             let r = m.rename
-            do { try fm.moveItem(at: url(r.temp), to: url(r.from)) } catch {
+            do { try fm.moveItem(at: url(r.temp), to: url(r.from)); try moveSidecar(r.sidecar, r.temp, r.from, in: folder) } catch {
                 stranded.append("\(r.from) is at \(r.temp) and should be at \(r.from) (\(reason(error)))")
                 remaining.renames.append(r)
             }
@@ -290,6 +317,7 @@ extension Mender {
             remaining.renames.append(r)
             var where_ = m.current
             if m.hidden, record.phase == .toFinal, !exists(r.to), (try? fm.moveItem(at: url(r.temp), to: url(r.to))) != nil {
+                try? moveSidecar(r.sidecar, r.temp, r.to, in: folder)
                 where_ = r.to
             }
             stranded.append("\(r.from) was not put back and stays as \(where_), because the name \(r.from) is now used by another file")
@@ -314,9 +342,30 @@ extension Mender {
             do { try fm.moveItem(at: from, to: url(t.name)) } catch {
                 notes.append("\(t.name) could not be put back: \(reason(error))")
                 remaining.trashed.append(t)
+                continue
+            }
+            if let side = t.sidecarTrashURL.flatMap({ URL(string: $0) }), fm.fileExists(atPath: side.path) {
+                if exists(t.name + sidecarSuffix) {
+                    notes.append("The undo file of \(t.name) was not put back: a file with that name is already in the folder.")
+                } else {
+                    do { try fm.moveItem(at: side, to: url(t.name + sidecarSuffix)) } catch {
+                        notes.append("The undo file of \(t.name) could not be put back: \(reason(error))")
+                    }
+                }
             }
         }
         return (remaining, stranded, notes)
+    }
+
+    /// Moves a part's own undo file (`<name>.bookmend-undo.json`) from beside one name to
+    /// beside another, when it has one and has not moved already.
+    private static func moveSidecar(_ has: Bool?, _ from: String, _ to: String, in folder: URL) throws {
+        guard has == true else { return }
+        let fm = FileManager.default
+        let source = folder.appendingPathComponent(from + sidecarSuffix)
+        let target = folder.appendingPathComponent(to + sidecarSuffix)
+        guard fm.fileExists(atPath: source.path), !fm.fileExists(atPath: target.path) else { return }
+        try fm.moveItem(at: source, to: target)
     }
 
     private static func write(_ record: PartsUndoFile, to url: URL) throws {

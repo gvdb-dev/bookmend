@@ -15,6 +15,12 @@ struct Walk {
     var books: [Item] = []
     /// A path that could not be read, and why.
     var problems: [(path: String, reason: String)] = []
+    /// Files and folders already taken, by their real path, so none is done twice.
+    var seen: Set<String> = []
+
+    mutating func isNew(_ url: URL) -> Bool {
+        seen.insert(url.standardizedFileURL.resolvingSymlinksInPath().path).inserted
+    }
 }
 
 private let audioExtensions: Set<String> = ["m4b", "m4a", "mp3"]
@@ -39,7 +45,7 @@ func walk(_ paths: [String]) -> Walk {
         if isDirectory.boolValue {
             walkFolder(url, display: path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path, into: &result)
         } else if isAudioName((path as NSString).lastPathComponent) {
-            result.files.append(Item(url: url, display: path))
+            if result.isNew(url) { result.files.append(Item(url: url, display: path)) }
         } else {
             result.problems.append((path, "not an .m4b, .m4a or .mp3 file"))
         }
@@ -48,6 +54,7 @@ func walk(_ paths: [String]) -> Walk {
 }
 
 private func walkFolder(_ folder: URL, display: String, into result: inout Walk) {
+    guard result.isNew(folder) else { return }
     let fm = FileManager.default
     let entries: [URL]
     do {
@@ -67,7 +74,7 @@ private func walkFolder(_ folder: URL, display: String, into result: inout Walk)
         if values?.isSymbolicLink == true { continue }
         if values?.isDirectory == true {
             walkFolder(url, display: shown, into: &result)
-        } else if values?.isRegularFile == true, isAudioName(name) {
+        } else if values?.isRegularFile == true, isAudioName(name), result.isNew(url) {
             result.files.append(Item(url: url, display: shown))
             audio += 1
         }
