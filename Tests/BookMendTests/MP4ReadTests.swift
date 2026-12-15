@@ -71,15 +71,73 @@ private func tempURL(_ name: String) -> URL {
     #expect(throws: MP4Error.fragmented) { try MP4Audio(b) }
 }
 
-@Test func refusesNonMP4AndTruncatedFiles() throws {
-    let a = tempURL("a.m4a"), b = tempURL("b.m4a")
-    defer { try? FileManager.default.removeItem(at: a); try? FileManager.default.removeItem(at: b) }
+@Test func refusesNonMP4() throws {
+    let a = tempURL("a.m4a")
+    defer { try? FileManager.default.removeItem(at: a) }
     try Data("not an mp4 file at all".utf8).write(to: a)
     #expect(throws: MP4Error.notMP4) { try MP4Audio(a) }
+}
+
+@Test func truncatedInsideMdatIsMalformedWithBoxName() throws {
+    let a = tempURL("a.m4a"), b = tempURL("b.m4a")
+    defer { try? FileManager.default.removeItem(at: a); try? FileManager.default.removeItem(at: b) }
     try Fixtures.makeAAC(at: a, seconds: 2)
-    let d = try Data(contentsOf: a)
-    try d.prefix(100).write(to: b)
-    #expect(throws: MP4Error.self) { try MP4Audio(b) }
+    let f = try MappedFile(a)
+    let mdat = try #require(try Boxes.children(of: 0..<f.count, in: f).first { $0.type == "mdat" })
+    try Data(contentsOf: a).prefix(mdat.start + 100).write(to: b)
+    #expect(throws: MP4Error.malformed("mdat")) { try MP4Audio(b) }
+}
+
+/// Copies a fixture, then patches bytes found by walking to the box.
+private func patched(_ path: [String], _ edit: (inout Data, Box, MappedFile) throws -> Void) throws -> URL {
+    let a = tempURL("src.m4a"), b = tempURL("hostile.m4a")
+    defer { try? FileManager.default.removeItem(at: a) }
+    try Fixtures.makeAAC(at: a, seconds: 2)
+    var d = try Data(contentsOf: a)
+    let f = try MappedFile(a)
+    let box = try #require(try Boxes.find(path, in: f))
+    try edit(&d, box, f)
+    try d.write(to: b)
+    return b
+}
+
+@Test func hostileCo64OffsetIsMalformedNotATrap() throws {
+    let a = tempURL("a.m4a"), c = tempURL("c.m4a")
+    defer { try? FileManager.default.removeItem(at: a); try? FileManager.default.removeItem(at: c) }
+    try Fixtures.makeAAC(at: a, seconds: 2)
+    try MP4Surgery.convertStcoToCo64(from: a, to: c)
+    let f = try MappedFile(c)
+    let co64 = try #require(try Boxes.find(["moov", "trak", "mdia", "minf", "stbl", "co64"], in: f))
+    var d = try Data(contentsOf: c)
+    let at = co64.body.lowerBound + 8
+    for i in 0..<8 { d[at + i] = i == 0 ? 0x7f : 0xff }  // Int.max
+    try d.write(to: c)
+    #expect(throws: MP4Error.self) { try MP4Audio(c) }
+    do { _ = try MP4Audio(c) } catch let e as MP4Error {
+        if case .malformed = e {} else { Issue.record("expected malformed, got \(e)") }
+    }
+}
+
+@Test func hugeSttsDeltaIsMalformedNotATrap() throws {
+    let u = try patched(["moov", "trak", "mdia", "minf", "stbl", "stts"]) { d, box, _ in
+        let p = box.body.lowerBound + 8
+        for i in 0..<8 { d[p + i] = 0xff }  // count and delta both 0xffffffff
+    }
+    defer { try? FileManager.default.removeItem(at: u) }
+    do { _ = try MP4Audio(u); Issue.record("expected a throw") } catch let e as MP4Error {
+        if case .malformed = e {} else { Issue.record("expected malformed, got \(e)") }
+    }
+}
+
+@Test func sttsAndStszCountMismatchIsMalformed() throws {
+    let u = try patched(["moov", "trak", "mdia", "minf", "stbl", "stts"]) { d, box, f in
+        let p = box.body.lowerBound + 8
+        let count = try f.u32(at: p)
+        let v = count &- 1
+        for i in 0..<4 { d[p + i] = UInt8((v >> (8 * UInt32(3 - i))) & 0xff) }
+    }
+    defer { try? FileManager.default.removeItem(at: u) }
+    #expect(throws: MP4Error.malformed("moov/trak/mdia/minf/stbl/stts")) { try MP4Audio(u) }
 }
 
 @Test func handlesBoxSizeZeroAndOne() throws {

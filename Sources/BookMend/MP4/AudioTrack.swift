@@ -39,9 +39,8 @@ public struct MP4Audio {
     public init(_ url: URL) throws {
         let f = try MappedFile(url)
         guard f.count >= 8 else { throw MP4Error.notMP4 }
-        let top: [Box]
-        do { top = try Boxes.children(of: 0..<f.count, in: f) } catch { throw MP4Error.notMP4 }
-        guard top.first?.type == "ftyp" else { throw MP4Error.notMP4 }
+        guard try f.u32(at: 4) == 0x66747970 else { throw MP4Error.notMP4 } // "ftyp"
+        let top = try Boxes.children(of: 0..<f.count, in: f)
         if top.contains(where: { $0.type == "moof" }) { throw MP4Error.fragmented }
         guard let moov = top.first(where: { $0.type == "moov" }) else { throw MP4Error.malformed("moov") }
         if try Boxes.child("mvex", of: moov, in: f) != nil { throw MP4Error.fragmented }
@@ -100,7 +99,10 @@ public struct MP4Audio {
             let c = Int(try f.u32(at: p)), d = Int(try f.u32(at: p + 4))
             runs.append((c, d))
             totalSamples += c
-            totalTicks += c * d
+            let (prod, o1) = c.multipliedReportingOverflow(by: d)
+            let (sum, o2) = totalTicks.addingReportingOverflow(prod)
+            guard !o1, !o2 else { throw MP4Error.malformed(sp + "stts") }
+            totalTicks = sum
         }
         soundDuration = Double(totalTicks) / Double(ts)
 
@@ -159,6 +161,7 @@ public struct MP4Audio {
         var sample = 0
         var run = 0
         for (ci, chunkStart) in chunkOffsets.enumerated() {
+            guard chunkStart <= f.count else { throw MP4Error.malformed(sp + "stco") }
             let chunkNumber = ci + 1
             while run + 1 < map.count, map[run + 1].first <= chunkNumber { run += 1 }
             guard !map.isEmpty, map[run].first <= chunkNumber else { throw MP4Error.malformed(sp + "stsc") }
@@ -166,7 +169,9 @@ public struct MP4Audio {
             for _ in 0..<map[run].perChunk {
                 guard sample < n else { throw MP4Error.malformed(sp + "stsc") }
                 offsets.append(off)
-                off += sizes[sample]
+                let (next, o) = off.addingReportingOverflow(sizes[sample])
+                guard !o else { throw MP4Error.malformed(sp + "stco") }
+                off = next
                 sample += 1
             }
         }
