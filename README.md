@@ -14,7 +14,7 @@ With Homebrew:
 brew install --cask gemglobalventures/tap/bookmend
 ```
 
-Or download the signed and notarised build from [GitHub Releases](../../releases).
+Or download the signed and notarised build from [GitHub Releases](https://github.com/gvdb-dev/bookmend/releases).
 
 Or build it from source:
 
