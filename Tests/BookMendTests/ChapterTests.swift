@@ -428,3 +428,28 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
     try Undo.revert(url, with: undo)
     #expect(try SafeUpdate.sha256(of: url) == shaBefore)
 }
+
+@Test func aLastBoxOfSizeZeroTooLargeToBeGivenItsSizeIsRefused() throws {
+    let url = try book()
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
+    try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D")])
+    try Fixtures.addNeroChapters(url, [(0, "Alpha"), (10, "Beta"), (20, "Gamma")])
+    let f = try MappedFile(url)
+    let last = try #require(try Boxes.children(of: 0..<f.count, in: f).last)
+    let h = try FileHandle(forUpdating: url)
+    try h.seek(toOffset: UInt64(last.start))
+    try h.write(contentsOf: Data([0, 0, 0, 0]))
+    // Sparse: the last box now runs past 4 GB, and takes next to no room on disk.
+    try h.truncate(atOffset: UInt64(UInt32.max) + (1 << 20))
+    try h.close()
+    #expect(try Boxes.children(of: 0..<(try MappedFile(url).count), in: try MappedFile(url)).last!.size > Int(UInt32.max))
+    let modified = try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+
+    let outcome = try Mender.mend(url, only: [.chapters])
+    #expect(outcome.mended.isEmpty)
+    #expect(Set(outcome.refused.map(\.0)) == [.chaptersDisagree, .chaptersBroken])
+    #expect(outcome.refused.allSatisfy { $0.1.contains("no stated size") })
+    // Not written: neither changed in place nor replaced.
+    #expect(try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date == modified)
+    #expect(try MappedFile(url).u32(at: last.start) == 0)
+}
