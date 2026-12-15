@@ -26,6 +26,13 @@ private func mixedBook(in dir: URL, name: String = "mixed.m4b") throws -> URL {
     return url
 }
 
+/// Runs `work` on a thread of its own: a re-encode blocks, so it is kept off the cooperative pool.
+private func offPool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { done in
+        Thread { done.resume(with: Result { try work() }) }.start()
+    }
+}
+
 /// The sound's playable length, as AVFoundation decodes it (priming left out).
 private func playableLength(_ url: URL) async throws -> Double {
     let track = try #require(try await AVURLAsset(url: url).loadTracks(withMediaType: .audio).first)
@@ -37,6 +44,12 @@ private func userData(_ url: URL) throws -> Data? {
     let f = try MappedFile(url)
     guard let udta = try Boxes.child("udta", of: audio.moov, in: f) else { return nil }
     return try f.bytes(udta.start..<(udta.start + udta.size))
+}
+
+private func fileType(_ url: URL) throws -> Data? {
+    let f = try MappedFile(url)
+    guard let ftyp = try Boxes.children(of: 0..<f.count, in: f).first, ftyp.type == "ftyp" else { return nil }
+    return try f.bytes(ftyp.start..<(ftyp.start + ftyp.size))
 }
 
 private func lists(_ url: URL) throws -> (quickTime: [Chapter]?, nero: [Chapter]?) {
@@ -63,7 +76,7 @@ private func isClean(_ url: URL) throws -> Bool {
     let original = try Data(contentsOf: url)
     let length = try await playableLength(url)
 
-    let kept = try Reencode.reencode(url, to: AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000))
+    let kept = try await offPool { try Reencode.reencode(url, to: AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)) }
 
     #expect(kept == dir.appendingPathComponent("book.before-bookmend.m4b"))
     #expect(try Data(contentsOf: kept) == original)
@@ -85,7 +98,7 @@ private func isClean(_ url: URL) throws -> Bool {
     try Fixtures.addNeroChapters(url, list)
     let udta = try #require(try userData(url))
 
-    try Reencode.reencode(url, to: try Reencode.target(matching: url))
+    _ = try await offPool { try Reencode.reencode(url, to: try Reencode.target(matching: url)) }
 
     #expect(try userData(url) == udta)
     let quickTime = try #require(try lists(url).quickTime)
@@ -95,7 +108,12 @@ private func isClean(_ url: URL) throws -> Bool {
     let asset = AVURLAsset(url: url)
     let languages = try await asset.load(.availableChapterLocales).map(\.identifier)
     let groups = try await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: languages.isEmpty ? ["en"] : languages)
-    #expect(groups.map { $0.timeRange.start.seconds.rounded() } == list.map { $0.0.rounded() })
+    #expect(groups.count == list.count)
+    for (group, (start, title)) in zip(groups, list) {
+        #expect(abs(group.timeRange.start.seconds - start) <= 0.010)
+        let item = group.items.first { $0.commonKey == .commonKeyTitle }
+        #expect(try await item?.load(.stringValue) == title)
+    }
     #expect(try isClean(url))
 }
 
@@ -140,7 +158,7 @@ private func isClean(_ url: URL) throws -> Bool {
     let original = try Data(contentsOf: url)
     let length = try await playableLength(url)
 
-    let outcome = try Mender.mend(url, only: [.reencode])
+    let outcome = try await offPool { try Mender.mend(url, only: [.reencode]) }
 
     #expect(outcome.mended == [.mixedFormats])
     #expect(outcome.refused.isEmpty)
@@ -158,11 +176,11 @@ private func isClean(_ url: URL) throws -> Bool {
     #expect(getxattr(url.path, "com.example.note", &note, 4, 0, 0) == 4 && note == Array("kept".utf8))
     #expect(try hidden(in: dir).isEmpty)
     // Nothing is left to mend, so a second call changes nothing.
-    let again = try Mender.mend(url, only: [.reencode])
+    let again = try await offPool { try Mender.mend(url, only: [.reencode]) }
     #expect(again.mended.isEmpty && again.refused.isEmpty && again.kept == nil)
 }
 
-@Test func reencodeRunsAloneAndLeavesTheRest() throws {
+@Test func reencodeRunsAloneAndLeavesTheRest() async throws {
     let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let url = try mixedBook(in: dir)
@@ -174,7 +192,7 @@ private func isClean(_ url: URL) throws -> Bool {
     try d.write(to: url)
     try Fixtures.moveIndexToEnd(url)
 
-    let outcome = try Mender.mend(url, only: Set(Mend.allCases))
+    let outcome = try await offPool { try Mender.mend(url, only: Set(Mend.allCases)) }
 
     #expect(outcome.mended == [.mixedFormats])
     #expect(outcome.kept != nil && outcome.undo == nil)
@@ -197,7 +215,7 @@ private func isClean(_ url: URL) throws -> Bool {
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["mixed.m4b"])
 }
 
-@Test func earlierOriginalStillKeptIsRefused() throws {
+@Test func earlierOriginalStillKeptIsRefused() async throws {
     let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let url = try mixedBook(in: dir)
@@ -205,7 +223,7 @@ private func isClean(_ url: URL) throws -> Bool {
     let earlier = dir.appendingPathComponent("mixed.before-bookmend.m4b")
     try Data("earlier".utf8).write(to: earlier)
 
-    let outcome = try Mender.mend(url, only: [.reencode])
+    let outcome = try await offPool { try Mender.mend(url, only: [.reencode]) }
 
     #expect(outcome.mended.isEmpty && outcome.kept == nil)
     #expect(outcome.refused.map(\.0) == [.mixedFormats])
@@ -239,14 +257,14 @@ private func isClean(_ url: URL) throws -> Bool {
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == ["link.m4b", "mixed.m4b"])
 }
 
-@Test func neroOnlyBookGetsNoChapterTrack() throws {
+@Test func neroOnlyBookGetsNoChapterTrack() async throws {
     let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let url = try mixedBook(in: dir)
     let list: [(Double, String)] = [(0, "One"), (5, "Two")]
     try Fixtures.addNeroChapters(url, list)
 
-    let outcome = try Mender.mend(url, only: [.reencode])
+    let outcome = try await offPool { try Mender.mend(url, only: [.reencode]) }
 
     #expect(outcome.mended == [.mixedFormats] && outcome.refused.isEmpty)
     let after = try lists(url)
@@ -255,14 +273,14 @@ private func isClean(_ url: URL) throws -> Bool {
     #expect(try isClean(url))
 }
 
-@Test func disagreeingNeroListTakesTheChosenList() throws {
+@Test func disagreeingNeroListTakesTheChosenList() async throws {
     let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let url = try mixedBook(in: dir)
     try Fixtures.addQuickTimeChapters(url, [(0, "One"), (5, "Two")])
     try Fixtures.addNeroChapters(url, [(0, "One"), (8, "Two")])
 
-    let outcome = try Mender.mend(url, only: [.reencode])
+    let outcome = try await offPool { try Mender.mend(url, only: [.reencode]) }
 
     #expect(outcome.mended == [.mixedFormats] && outcome.refused.isEmpty)
     let after = try lists(url)
@@ -286,18 +304,49 @@ private func isClean(_ url: URL) throws -> Bool {
     #expect(target.bitRate == 32_000)
 }
 
-@Test func damagedSoundIsRefused() throws {
+@Test func damagedSoundIsRefused() async throws {
     let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let url = try mixedBook(in: dir)
     try Fixtures.corrupt(url, packets: 20..<40)
     let original = try Data(contentsOf: url)
 
-    let outcome = try Mender.mend(url, only: [.reencode])
+    let outcome = try await offPool { try Mender.mend(url, only: [.reencode]) }
 
     #expect(outcome.mended.isEmpty && outcome.kept == nil)
     #expect(outcome.refused.map(\.0) == [.mixedFormats])
     #expect(outcome.refused.first?.1 == "the sound could not be read through")
     #expect(try Data(contentsOf: url) == original)
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["mixed.m4b"])
+}
+
+@Test func fileTypeIsKept() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 5, sampleRate: 22050, channels: 1)
+    let ftyp = try #require(try fileType(url))
+    #expect(ftyp[8..<12] == Data("M4B ".utf8))
+
+    _ = try await offPool { try Reencode.reencode(url, to: AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)) }
+
+    #expect(try fileType(url) == ftyp)
+    #expect(try isClean(url))
+}
+
+@Test func failedSwapLeavesTheOriginal() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 5, sampleRate: 22050, channels: 1)
+    let original = try Data(contentsOf: url)
+
+    await #expect(throws: POSIXError(.EIO)) {
+        try await offPool {
+            try Reencode.reencode(url, to: AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000), rename: { _, _ in EIO })
+        }
+    }
+
+    #expect(try Data(contentsOf: url) == original)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["book.m4b"])
 }

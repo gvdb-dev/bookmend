@@ -203,8 +203,11 @@ enum MovieWriter {
     /// one uses the `free` box that follows it if the rest fits; otherwise the file is rewritten
     /// with every later chunk offset moved. Sound is never held in memory: boxes are streamed in
     /// 4 MB pieces.
+    ///
+    /// `fileType`, a whole `ftyp` box, takes the place of the file's own when given and
+    /// different; the file is then rewritten, with every chunk offset moved.
     @discardableResult
-    static func write(moov newMoov: Data, into copy: URL, placement: Placement) throws -> [UndoBox] {
+    static func write(moov newMoov: Data, into copy: URL, placement: Placement, fileType: Data? = nil) throws -> [UndoBox] {
         guard newMoov.count >= 8,
               Int(MappedFile(data: newMoov).u32OrZero(at: 0)) == newMoov.count,
               Array(newMoov[(newMoov.startIndex + 4)..<(newMoov.startIndex + 8)]) == Array("moov".utf8)
@@ -220,7 +223,17 @@ enum MovieWriter {
         layout[mi].stored = originalMoov
 
         let toFront = placement == .front && (top.first { $0.type == "mdat" }.map { old.start > $0.start } ?? false)
-        if !toFront {
+        var newType: Data?
+        if let fileType {
+            guard fileType.count >= 8, Int(MappedFile(data: fileType).u32OrZero(at: 0)) == fileType.count,
+                  Array(fileType[(fileType.startIndex + 4)..<(fileType.startIndex + 8)]) == Array("ftyp".utf8),
+                  top.first?.type == "ftyp" else { throw MP4Error.malformed("new ftyp") }
+            if try f.bytes(top[0].start..<(top[0].start + top[0].size)) != fileType {
+                newType = fileType
+                layout[0].stored = try f.bytes(top[0].start..<(top[0].start + top[0].size))
+            }
+        }
+        if !toFront && newType == nil {
             if newMoov.count == old.size {
                 try overwrite(copy, [(old.start, newMoov)])
                 return layout
@@ -261,6 +274,9 @@ enum MovieWriter {
             if i == mi {
                 pieces.append(.data(newMoov))
                 pos += newMoov.count
+            } else if i == 0, let newType {
+                pieces.append(.data(newType))
+                pos += newType.count
             } else {
                 pieces.append(.copy(box.start..<(box.start + box.size)))
                 moves.append((box.start..<(box.start + box.size), pos - box.start))
@@ -273,7 +289,7 @@ enum MovieWriter {
             if let m = moves.first(where: { $0.range.upperBound == offset }) { return offset + m.shift }
             throw MP4Error.malformed("chunk offset outside the boxes")
         }
-        pieces = pieces.map { if case .data = $0 { return .data(shifted) } else { return $0 } }
+        pieces = pieces.enumerated().map { k, piece in order[k] == mi ? .data(shifted) : piece }
         try rewrite(copy, from: f, pieces: pieces)
         return layout
     }

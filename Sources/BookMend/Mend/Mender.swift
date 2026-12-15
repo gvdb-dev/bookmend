@@ -4,7 +4,7 @@ public enum Mend: String, Codable, Sendable, CaseIterable {
     case silence, index, length, chapters, parts, reencode
 }
 
-public struct MendOutcome {
+public struct MendOutcome: Sendable {
     public var mended: [Fault]
     public var refused: [(Fault, String)]
     public var undo: UndoRecord?
@@ -135,8 +135,16 @@ public enum Mender {
             return true
         }
         outcome.mended.append(.mixedFormats)
+        // The swap is done: a check that cannot run is reported, not thrown, so `kept` is.
+        let found: [Finding]
+        do {
+            found = try QuickCheck.findings(for: url)
+        } catch {
+            outcome.refused.append((.notHandled, "the re-encoded file could not be checked (\(error)); " + afterReencode))
+            return true
+        }
         var left: [Fault] = []
-        for finding in try QuickCheck.findings(for: url) where !left.contains(finding.fault) { left.append(finding.fault) }
+        for finding in found where !left.contains(finding.fault) { left.append(finding.fault) }
         outcome.refused += left.map { ($0, afterReencode) }
         return true
     }

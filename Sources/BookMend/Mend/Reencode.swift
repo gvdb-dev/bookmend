@@ -59,8 +59,18 @@ public enum Reencode {
     ///
     /// Throws `Refused` when it will not or cannot be done, `SafeUpdateError` for a link,
     /// folder or locked file. On any failure the original is left untouched.
+    ///
+    /// It blocks until the whole book is written and checked, and waits on AVFoundation's
+    /// loading: call it from a plain thread (a `Thread`, or a global dispatch queue), not from
+    /// an actor or a task on the cooperative pool.
     @discardableResult
     public static func reencode(_ url: URL, to target: AudioTarget) throws -> URL {
+        try reencode(url, to: target, rename: { Darwin.rename($0.path, $1.path) == 0 ? 0 : errno })
+    }
+
+    /// As `reencode`, with the final rename given, for tests of a failed swap only. `rename`
+    /// returns 0, or an `errno`.
+    static func reencode(_ url: URL, to target: AudioTarget, rename: (URL, URL) -> Int32) throws -> URL {
         try checkExtension(url)
         try SafeUpdate.checkReplaceable(url)
         let kept = keptURL(for: url)
@@ -68,25 +78,44 @@ public enum Reencode {
         if lstat(kept.path, &info) == 0 { throw Refused(keptReason) }
 
         let plan = try Plan(url)
-        let fm = FileManager.default
+        let ftyp = try fileType(of: url)
         let temp = url.deletingLastPathComponent().appendingPathComponent(".bookmend-\(UUID().uuidString).\(url.pathExtension)")
         do {
             let length = try write(url, to: temp, target: target, chapters: plan.quickTime)
-            try placeUserData(plan.userData, into: temp)
+            try finish(temp, userData: plan.userData, ftyp: ftyp)
             try verify(temp, length: length, plan: plan)
             try SafeUpdate.copyAttributes(from: url, to: temp)
-            try fm.moveItem(at: url, to: kept)
-            do {
-                try fm.moveItem(at: temp, to: url)
-            } catch {
-                try? fm.moveItem(at: kept, to: url)
-                throw error
-            }
+            try swap(url, kept: kept, temp: temp, rename: rename)
         } catch {
             if !SafeUpdate.discard(temp) { throw SafeUpdateError.cleanupFailed(temp.path, after: "\(error)") }
             throw error
         }
         return kept
+    }
+
+    /// The original gets a second name, `kept`, by a hard link (refused if that name is taken),
+    /// then the new file is renamed over the original's name: the name always holds a whole
+    /// book. If the rename fails the link is removed again.
+    private static func swap(_ url: URL, kept: URL, temp: URL, rename: (URL, URL) -> Int32) throws {
+        if link(url.path, kept.path) != 0 {
+            let code = errno
+            if code == EEXIST { throw Refused(keptReason) }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        let code = rename(temp, url)
+        guard code != 0 else { return }
+        let failure = POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        if unlink(kept.path) != 0 { throw SafeUpdateError.cleanupFailed(kept.path, after: "\(failure)") }
+        throw failure
+    }
+
+    /// The whole `ftyp` box of a file.
+    private static func fileType(of url: URL) throws -> Data {
+        let f = try MappedFile(url)
+        guard let ftyp = try Boxes.children(of: 0..<f.count, in: f).first, ftyp.type == "ftyp" else {
+            throw MP4Error.malformed("ftyp")
+        }
+        return try f.bytes(ftyp.start..<(ftyp.start + ftyp.size))
     }
 
     private static func checkExtension(_ url: URL) throws {
@@ -142,25 +171,28 @@ public enum Reencode {
         }
     }
 
-    /// Puts `userData` into the new file's `moov` in place of its own `udta`, with the new
+    /// Gives the new file the original's `ftyp` (`M4B ` for a book, where the writer puts
+    /// `M4A `), and puts `userData` into its `moov` in place of its own `udta`, with the new
     /// gapless info (`iTunSMPB`): the original's describes the old encoding's priming and length.
-    private static func placeUserData(_ userData: Data?, into temp: URL) throws {
-        guard let userData else { return }
+    private static func finish(_ temp: URL, userData: Data?, ftyp: Data) throws {
         let audio = try MP4Audio(temp)
         let f = try MappedFile(temp)
         var moov = try f.bytes(audio.moov.start..<(audio.moov.start + audio.moov.size))
-        let local = MappedFile(data: moov)
-        guard let top = try Boxes.children(of: 0..<local.count, in: local).first else { throw MP4Error.malformed("moov") }
-        let old = try Boxes.child("udta", of: top, in: local)
-        var fresh: (item: Data, meta: Data)?
-        if let old, let item = try UserData.gaplessItem(in: local, udta: old),
-           let meta = try Boxes.child("meta", of: old, in: local) {
-            fresh = (try local.bytes(item.start..<(item.start + item.size)), try local.bytes(meta.start..<(meta.start + meta.size)))
+        if let userData {
+            let local = MappedFile(data: moov)
+            guard let top = try Boxes.children(of: 0..<local.count, in: local).first else { throw MP4Error.malformed("moov") }
+            let old = try Boxes.child("udta", of: top, in: local)
+            var fresh: (item: Data, meta: Data)?
+            if let old, let item = try UserData.gaplessItem(in: local, udta: old),
+               let meta = try Boxes.child("meta", of: old, in: local) {
+                fresh = (try local.bytes(item.start..<(item.start + item.size)),
+                         try local.bytes(meta.start..<(meta.start + meta.size)))
+            }
+            let udta = try UserData.withGapless(userData, from: fresh)
+            let range = old.map { $0.start..<($0.start + $0.size) } ?? (top.size..<top.size)
+            try MoovEdit.apply([MoovEdit.Change(range: range, bytes: udta, parents: [top])], to: &moov)
         }
-        let udta = try UserData.withGapless(userData, from: fresh)
-        let range = old.map { $0.start..<($0.start + $0.size) } ?? (top.size..<top.size)
-        try MoovEdit.apply([MoovEdit.Change(range: range, bytes: udta, parents: [top])], to: &moov)
-        try MovieWriter.write(moov: moov, into: temp, placement: .front)
+        try MovieWriter.write(moov: moov, into: temp, placement: .front, fileType: ftyp)
     }
 
     // MARK: Writing
@@ -185,7 +217,6 @@ public enum Reencode {
         reader.add(output)
 
         let writer = try AVAssetWriter(outputURL: temp, fileType: .m4a)
-        defer { removeWriterLeftovers(beside: temp) }
         writer.shouldOptimizeForNetworkUse = true
         let bitRate = encoderBitRate(nearest: target.bitRate, sampleRate: target.sampleRate, channels: target.channels)
         let aac: [String: Any] = [
@@ -230,27 +261,31 @@ public enum Reencode {
             var soundDone = false
             var lastProgress = Date()
             while !soundDone || nextChapter < chapters.count {
-                var progressed = false
-                if let text, let format, nextChapter < chapters.count, text.isReadyForMoreMediaData {
-                    let c = chapters[nextChapter]
-                    let next = nextChapter + 1 < chapters.count ? chapters[nextChapter + 1].start : end
-                    guard text.append(try textSample(c.title, from: c.start, to: next, format: format)) else {
-                        throw Refused("the chapters cannot be written")
+                // Each pass releases the sample buffers it made.
+                let progressed = try autoreleasepool { () throws -> Bool in
+                    var progressed = false
+                    if let text, let format, nextChapter < chapters.count, text.isReadyForMoreMediaData {
+                        let c = chapters[nextChapter]
+                        let next = nextChapter + 1 < chapters.count ? chapters[nextChapter + 1].start : end
+                        guard text.append(try textSample(c.title, from: c.start, to: next, format: format)) else {
+                            throw Refused("the chapters cannot be written")
+                        }
+                        nextChapter += 1
+                        if nextChapter == chapters.count { text.markAsFinished() }
+                        progressed = true
                     }
-                    nextChapter += 1
-                    if nextChapter == chapters.count { text.markAsFinished() }
-                    progressed = true
-                }
-                if !soundDone, audio.isReadyForMoreMediaData {
-                    if let buffer = output.copyNextSampleBuffer() {
-                        frames += CMSampleBufferGetNumSamples(buffer)
-                        guard audio.append(buffer) else { throw Refused("the new file cannot be written") }
-                    } else {
-                        guard reader.status == .completed else { throw Refused("the sound could not be read through") }
-                        audio.markAsFinished()
-                        soundDone = true
+                    if !soundDone, audio.isReadyForMoreMediaData {
+                        if let buffer = output.copyNextSampleBuffer() {
+                            frames += CMSampleBufferGetNumSamples(buffer)
+                            guard audio.append(buffer) else { throw Refused("the new file cannot be written") }
+                        } else {
+                            guard reader.status == .completed else { throw Refused("the sound could not be read through") }
+                            audio.markAsFinished()
+                            soundDone = true
+                        }
+                        progressed = true
                     }
-                    progressed = true
+                    return progressed
                 }
                 guard writer.status == .writing else { throw Refused("the new file cannot be written") }
                 if progressed {
@@ -264,10 +299,13 @@ public enum Reencode {
             writer.finishWriting { done.signal() }
             done.wait()
             guard writer.status == .completed else { throw Refused("the new file could not be written") }
+            try removeWriterLeftovers(beside: temp)
             return Double(frames) / Double(target.sampleRate)
         } catch {
             reader.cancelReading()
             if writer.status == .writing { writer.cancelWriting() }
+            if case SafeUpdateError.cleanupFailed = error { throw error }
+            try removeWriterLeftovers(beside: temp, after: error)
             throw error
         }
     }
@@ -301,12 +339,22 @@ public enum Reencode {
     }
 
     /// The writer works in `<temp>.sb-…` beside its output and deletes it some time after it
-    /// has finished, or not at all when it fails: delete it now.
-    private static func removeWriterLeftovers(beside temp: URL) {
+    /// has finished, or not at all when it fails: delete it now. Throws `cleanupFailed` with
+    /// the path of one that cannot be deleted; `after` says what went wrong before, if anything.
+    private static func removeWriterLeftovers(beside temp: URL, after earlier: Error? = nil) throws {
         let folder = temp.deletingLastPathComponent()
         let prefix = temp.lastPathComponent + ".sb-"
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(prefix) {
-            _ = SafeUpdate.discard(folder.appendingPathComponent(name))
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        } catch {
+            throw SafeUpdateError.cleanupFailed(folder.appendingPathComponent(prefix).path, after: "\(earlier ?? error)")
+        }
+        for name in names where name.hasPrefix(prefix) {
+            let leftover = folder.appendingPathComponent(name)
+            if !SafeUpdate.discard(leftover) {
+                throw SafeUpdateError.cleanupFailed(leftover.path, after: earlier.map { "\($0)" } ?? "the new file was written")
+            }
         }
     }
 
@@ -400,56 +448,5 @@ public enum Reencode {
         done.wait()
         guard let result = outcome.result else { throw Refused("the sound cannot be read") }
         return try result.get()
-    }
-}
-
-/// The parts of `moov/udta` a re-encode looks inside: the iTunes gapless item, a `----` box in
-/// `meta/ilst` whose `name` is `iTunSMPB`.
-enum UserData {
-    /// `meta` is a full box: its children start after version and flags.
-    private static func ilst(of meta: Box, in f: MappedFile) throws -> Box? {
-        guard meta.body.count >= 4 else { return nil }
-        return try Boxes.children(of: (meta.body.lowerBound + 4)..<meta.body.upperBound, in: f).first { $0.type == "ilst" }
-    }
-
-    static func gaplessItem(in f: MappedFile, udta: Box) throws -> Box? {
-        guard let meta = try Boxes.child("meta", of: udta, in: f), let ilst = try ilst(of: meta, in: f) else { return nil }
-        for item in try Boxes.children(of: ilst.body, in: f) where item.type == "----" {
-            for part in try Boxes.children(of: item.body, in: f) where part.type == "name" && part.body.count >= 4 {
-                if try f.bytes((part.body.lowerBound + 4)..<part.body.upperBound) == Data("iTunSMPB".utf8) { return item }
-            }
-        }
-        return nil
-    }
-
-    /// The `udta` bytes with the gapless item `fresh.item` in place of its own, or removed when
-    /// `fresh` is nil. Without one of its own, the item goes at the end of its `ilst`, in a new
-    /// `ilst` at the end of its `meta`, or (with no `meta`) `fresh.meta` goes at its end.
-    static func withGapless(_ udta: Data, from fresh: (item: Data, meta: Data)?) throws -> Data {
-        let f = MappedFile(data: udta)
-        guard let box = try Boxes.children(of: 0..<f.count, in: f).first, box.type == "udta" else {
-            throw MP4Error.malformed("udta")
-        }
-        let meta = try Boxes.child("meta", of: box, in: f)
-        let list = try meta.flatMap { try ilst(of: $0, in: f) }
-        func end(_ b: Box) -> Range<Int> { (b.start + b.size)..<(b.start + b.size) }
-        let change: MoovEdit.Change
-        if let old = try gaplessItem(in: f, udta: box), let meta, let list {
-            change = MoovEdit.Change(range: old.start..<(old.start + old.size), bytes: fresh?.item ?? Data(),
-                                     parents: [box, meta, list])
-        } else if let fresh {
-            if let meta, let list {
-                change = MoovEdit.Change(range: end(list), bytes: fresh.item, parents: [box, meta, list])
-            } else if let meta {
-                change = MoovEdit.Change(range: end(meta), bytes: MoovEdit.box("ilst", fresh.item), parents: [box, meta])
-            } else {
-                change = MoovEdit.Change(range: end(box), bytes: fresh.meta, parents: [box])
-            }
-        } else {
-            return udta
-        }
-        var out = udta
-        try MoovEdit.apply([change], to: &out)
-        return out
     }
 }
