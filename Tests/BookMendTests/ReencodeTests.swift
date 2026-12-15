@@ -117,16 +117,17 @@ private func isClean(_ url: URL) throws -> Bool {
     #expect(try isClean(url))
 }
 
-@Test func mp3IsRefused() throws {
+@Test func aSingleMP3HasNothingToReencodeAndIsNotRefused() throws {
     let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let url = dir.appendingPathComponent("book.mp3")
     let original = Fixtures.makeMP3(frames: 200)
     try original.write(to: url)
 
+    // One MP3 file is one format: there is nothing mixed to refuse.
     let outcome = try Mender.mend(url, only: [.reencode])
 
-    #expect(outcome.refused.contains { $0.0 == .mixedFormats && $0.1 == "MP3 books are not re-encoded" })
+    #expect(outcome.refused.isEmpty)
     #expect(outcome.mended.isEmpty && outcome.kept == nil)
     #expect(throws: Reencode.Refused("MP3 books are not re-encoded")) {
         try Reencode.reencode(url, to: AudioTarget(sampleRate: 44100, channels: 1, bitRate: 64_000))

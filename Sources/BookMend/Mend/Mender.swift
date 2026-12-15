@@ -162,7 +162,8 @@ public enum Mender {
         switch url.pathExtension.lowercased() {
         case "m4b", "m4a": break
         case "mp3":
-            outcome.refused.append((.mixedFormats, Reencode.mp3Reason))
+            // One MP3 file is read as one format, so it is never mixed: nothing to re-encode,
+            // and nothing to refuse. MP3 parts of a mixed book are refused by `reencodeParts`.
             return false
         default: throw MP4Error.notMP4
         }
