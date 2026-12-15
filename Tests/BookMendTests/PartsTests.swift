@@ -366,7 +366,9 @@ private struct Injected: Error {}
     #expect(throws: PartsInterrupted.self) {
         try Mender.mendParts(in: dir, order: .tracks, dryRun: false) { if $0 == .afterPhase1 { throw PartsInterrupted() } }
     }
-    #expect(try names(dir).isEmpty)  // everything is under hidden temporary names
+    // The three parts are under visible temporary names; the copy is in the Trash.
+    #expect(try names(dir).count == 3)
+    #expect(try names(dir).allSatisfy { $0.contains(" (bookmend ") && $0.hasSuffix(".mp3") })
     try Mender.unmendParts(in: dir)
     #expect(try names(dir) == originals)
     #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(".bookmend-parts-undo.json").path))
@@ -537,7 +539,7 @@ private struct Injected: Error {}
 @Test func trashedFileWithUnknownLocationIsReportedAndKept() throws {
     let dir = try makeFolder()
     defer { try? FileManager.default.removeItem(at: dir) }
-    let record = PartsUndoFile(phase: .toFinal, renames: [],
+    let record = PartsUndoFile(tempID: "abc123", phase: .toFinal, renames: [],
                                trashed: [.init(name: "x.mp3", trashURL: nil, note: "moved to the Trash, location unknown")])
     try JSONEncoder().encode(record).write(to: dir.appendingPathComponent(".bookmend-parts-undo.json"))
     let notes = try Mender.unmendParts(in: dir)
@@ -563,4 +565,95 @@ private struct Injected: Error {}
     let digits = ["Track 10.mp3", "Track 2.mp3"]
     #expect(digits.sorted(by: Parts.plainLess) == digits)
     #expect(digits.sorted(by: Parts.naturalLess) == digits.reversed())
+}
+
+// MARK: Visible temporary names
+
+@Test func temporaryNamesAreVisibleAndKeepTheExtension() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "B.mp3", frames: 11)
+    try mp3(dir, "A.mp3", frames: 12)
+    #expect(throws: PartsInterrupted.self) {
+        try Mender.mendParts(in: dir, order: .names, dryRun: false) { if $0 == .afterPhase1 { throw PartsInterrupted() } }
+    }
+    let journal = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: dir.appendingPathComponent(".bookmend-parts-undo.json")))
+    #expect(journal.tempID.count == 6)
+    #expect(try names(dir) == ["A (bookmend \(journal.tempID)).mp3", "B (bookmend \(journal.tempID)).mp3"])
+}
+
+@Test func findingsOnAnUnfinishedMendIsOneNotHandled() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "Track 10.mp3", frames: 11)
+    try mp3(dir, "Track 2.mp3", frames: 12)
+    #expect(throws: PartsInterrupted.self) {
+        try Mender.mendParts(in: dir, order: .names, dryRun: false) { if $0 == .afterPhase1 { throw PartsInterrupted() } }
+    }
+    let found = try Parts.findings(in: dir)
+    #expect(found == [Finding(fault: .notHandled, detail: "a mend of this folder did not finish; run unmend", spans: [])])
+    try Mender.unmendParts(in: dir)
+    #expect(try Parts.findings(in: dir).map(\.fault) == [.partsOrder])
+}
+
+@Test func partBlockedInTheTempPhaseStaysVisibleAtItsTempName() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "A.mp3", frames: 11)
+    try mp3(dir, "B.mp3", frames: 12)
+    #expect(throws: PartsInterrupted.self) {
+        try Mender.mendParts(in: dir, order: .names, dryRun: false) { if $0 == .afterPhase1 { throw PartsInterrupted() } }
+    }
+    let journal = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: dir.appendingPathComponent(".bookmend-parts-undo.json")))
+    #expect(journal.phase == .toTemp)
+    let blocked = Data("theirs".utf8)
+    try blocked.write(to: dir.appendingPathComponent("B.mp3"))
+    let tempB = "B (bookmend \(journal.tempID)).mp3"
+    #expect(throws: PartsError.stranded(["B.mp3 was not put back and stays as \(tempB), because the name B.mp3 is now used by another file"])) {
+        try Mender.unmendParts(in: dir)
+    }
+    #expect(try names(dir) == ["A.mp3", "B.mp3", tempB].sorted())
+    #expect(try Data(contentsOf: dir.appendingPathComponent("B.mp3")) == blocked)
+    let after = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: dir.appendingPathComponent(".bookmend-parts-undo.json")))
+    #expect(after.renames.map(\.from) == ["B.mp3"])
+}
+
+@Test func partWhoseOldAndFinalNamesAreBothTakenStaysVisible() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "A.mp3", frames: 11)
+    try mp3(dir, "B.mp3", frames: 12)
+    #expect(throws: PartsInterrupted.self) {
+        try Mender.mendParts(in: dir, order: .names, dryRun: false) { if $0 == .beforeFinal(1) { throw PartsInterrupted() } }
+    }
+    // A is final; B waits under its temporary name. Take B's old name and its final name.
+    try Data("old".utf8).write(to: dir.appendingPathComponent("B.mp3"))
+    try Data("final".utf8).write(to: dir.appendingPathComponent("2 - B.mp3"))
+    #expect(throws: PartsError.self) { try Mender.unmendParts(in: dir) }
+    let all = try names(dir)
+    #expect(all.contains("A.mp3"))
+    #expect(all.filter { $0.contains(" (bookmend ") }.count == 1)  // B is still there, visible
+    #expect(try Data(contentsOf: dir.appendingPathComponent("B.mp3")) == Data("old".utf8))
+    #expect(try Data(contentsOf: dir.appendingPathComponent("2 - B.mp3")) == Data("final".utf8))
+    #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent(".bookmend-parts-undo.json").path))
+}
+
+@Test func nameTakenAfterTheCheckLeavesThePartVisibleAndNothingOverwritten() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "A.mp3", frames: 11)
+    try mp3(dir, "B.mp3", frames: 12)
+    try mp3(dir, "C.mp3", frames: 13)
+    let out = try Mender.mendParts(in: dir, order: .names, dryRun: false)
+    let theirs = Data("theirs".utf8)
+    #expect(throws: PartsError.self) {
+        try Mender.unmendParts(in: dir) { try? theirs.write(to: dir.appendingPathComponent("B.mp3")) }
+    }
+    let all = try names(dir)
+    #expect(all.contains("A.mp3") && all.contains("C.mp3") && all.contains("B.mp3"))
+    #expect(all.count == 4)
+    #expect(all.filter { $0.contains(" (bookmend ") }.count == 1)  // B is visible under its temporary name
+    #expect(try Data(contentsOf: dir.appendingPathComponent("B.mp3")) == theirs)
+    let after = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: out.undoFile!))
+    #expect(after.renames.map(\.from) == ["B.mp3"])
 }

@@ -68,6 +68,9 @@ struct PartsUndoFile: Codable, Equatable {
     /// toFinal: files are at their temporary or final names.
     enum Phase: String, Codable { case planned, toTemp, toFinal }
     var version = 2
+    /// The id in this mend's temporary names, `<name> (bookmend <id>).<ext>`. They are visible, so
+    /// no failure can leave a part hidden.
+    var tempID: String
     var phase: Phase
     var renames: [Rename]
     var trashed: [Trashed]
@@ -129,10 +132,21 @@ extension Mender {
         if dryRun { return PartsOutcome(renames: renames, trashed: extras) }
         if renames.isEmpty && extras.isEmpty { return PartsOutcome() }
 
-        let token = UUID().uuidString
+        let taken = Set(everything.map { $0.lowercased() } + renames.map { $0.to.lowercased() })
+        func temp(_ name: String, _ id: String) -> String {
+            let ext = (name as NSString).pathExtension
+            let stem = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
+            return "\(stem) (bookmend \(id))" + (ext.isEmpty ? "" : "." + ext)
+        }
+        let letters = Array("abcdefghijklmnopqrstuvwxyz0123456789")
+        var id = ""
+        repeat {
+            id = String((0..<6).map { _ in letters.randomElement()! })
+        } while renames.contains { taken.contains(temp($0.from, id).lowercased()) }
         var record = PartsUndoFile(
+            tempID: id,
             phase: .planned,
-            renames: renames.enumerated().map { .init(from: $1.from, temp: ".bookmend-tmp-\(token)-\($0)", to: $1.to) },
+            renames: renames.map { .init(from: $0.from, temp: temp($0.from, id), to: $0.to) },
             trashed: extras.map { .init(name: $0, trashURL: nil) })
         do { try write(record, to: undoURL) } catch {
             throw PartsError.failed("Nothing was changed: the undo file could not be written (\(Self.reason(error))).")
@@ -184,6 +198,12 @@ extension Mender {
     /// could not be put back.
     @discardableResult
     public static func unmendParts(in folder: URL) throws -> [String] {
+        try unmendParts(in: folder, afterCheck: nil)
+    }
+
+    /// As `unmendParts`, with a hook that runs after the names are checked and before anything
+    /// moves. For tests of a name taken in between.
+    static func unmendParts(in folder: URL, afterCheck: (() -> Void)?) throws -> [String] {
         let fm = FileManager.default
         let undoURL = folder.appendingPathComponent(partsUndoName)
         struct Version: Decodable { var version: Int }
@@ -200,7 +220,7 @@ extension Mender {
         do { record = try JSONDecoder().decode(PartsUndoFile.self, from: data) } catch {
             throw PartsError.failed("There is no readable undo file in this folder.")
         }
-        let back = restore(record, in: folder)
+        let back = restore(record, in: folder, afterCheck: afterCheck)
         if back.remaining.renames.isEmpty, back.remaining.trashed.isEmpty {
             try fm.removeItem(at: undoURL)
         } else {
@@ -214,7 +234,7 @@ extension Mender {
 
     /// Puts parts and trashed files back. `remaining` is what is still not back; `stranded`
     /// says where each part that could not be put back is; `notes` is about trashed files.
-    private static func restore(_ record: PartsUndoFile, in folder: URL)
+    private static func restore(_ record: PartsUndoFile, in folder: URL, afterCheck: (() -> Void)? = nil)
         -> (remaining: PartsUndoFile, stranded: [String], notes: [String]) {
         let fm = FileManager.default
         func url(_ n: String) -> URL { folder.appendingPathComponent(n) }
@@ -248,6 +268,7 @@ extension Mender {
             blocked += now
             moving.removeAll { m in now.contains { $0.rename == m.rename } }
         }
+        afterCheck?()
         // Two phases, as the mend did: finals to temporary names, then temporary names to old names.
         var atTemp = moving.filter(\.hidden)
         for m in moving where !m.hidden {

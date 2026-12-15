@@ -138,7 +138,21 @@ public enum Parts {
         return out.sorted { naturalLess($0.0.name, $1.0.name) }
     }
 
+    /// True when a mend of the folder stopped part way: its undo file is there and a part still
+    /// has a temporary name (or the undo file cannot be read).
+    static func unfinishedMend(in folder: URL) -> Bool {
+        let fm = FileManager.default
+        let file = folder.appendingPathComponent(Mender.partsUndoName)
+        guard fm.fileExists(atPath: file.path) else { return false }
+        guard let data = try? Data(contentsOf: file),
+              let record = try? JSONDecoder().decode(PartsUndoFile.self, from: data) else { return true }
+        return record.renames.contains { fm.fileExists(atPath: folder.appendingPathComponent($0.temp).path) }
+    }
+
     public static func findings(in folder: URL) throws -> [Finding] {
+        if unfinishedMend(in: folder) {
+            return [Finding(fault: .notHandled, detail: "a mend of this folder did not finish; run unmend", spans: [])]
+        }
         var parts: [Part] = []
         var unreadable: [Finding] = []
         for url in try files(in: folder) {
