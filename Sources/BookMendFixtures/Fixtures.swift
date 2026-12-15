@@ -198,3 +198,121 @@ extension Fixtures {
         }
     }
 }
+
+// MARK: Index and length
+
+extension Fixtures {
+    private struct Piece { let type: String; let start: Int; let size: Int }
+
+    private static func pieces(_ d: Data, in r: Range<Int>) throws -> [Piece] {
+        var out: [Piece] = []
+        var pos = r.lowerBound
+        while r.upperBound - pos >= 8 {
+            let size = be32(d, pos)
+            guard size >= 8, size <= r.upperBound - pos else { throw MP4Error.malformed("box at \(pos)") }
+            let type = String(decoding: d[(d.startIndex + pos + 4)..<(d.startIndex + pos + 8)], as: UTF8.self)
+            out.append(Piece(type: type, start: pos, size: size))
+            pos += size
+        }
+        return out
+    }
+
+    private static func child(_ type: String, of p: Piece, in d: Data) throws -> Piece? {
+        try pieces(d, in: (p.start + 8)..<(p.start + p.size)).first { $0.type == type }
+    }
+
+    private static func put(_ d: inout Data, _ v: UInt64, at: Int, bytes: Int) {
+        for i in 0..<bytes { d[d.startIndex + at + i] = UInt8((v >> UInt64(8 * (bytes - 1 - i))) & 0xff) }
+    }
+
+    /// Moves the `moov` box to the end of the file, after the `mdat`, and lowers every chunk
+    /// offset that pointed past it.
+    public static func moveIndexToEnd(_ url: URL) throws {
+        let d = try Data(contentsOf: url)
+        let top = try pieces(d, in: 0..<d.count)
+        guard let moov = top.first(where: { $0.type == "moov" }) else { throw MP4Error.malformed("moov") }
+        var moovData = Data(d[(d.startIndex + moov.start)..<(d.startIndex + moov.start + moov.size)])
+        let end = moov.start + moov.size
+        for trak in try pieces(moovData, in: 8..<moovData.count) where trak.type == "trak" {
+            guard let mdia = try child("mdia", of: trak, in: moovData),
+                  let minf = try child("minf", of: mdia, in: moovData),
+                  let stbl = try child("stbl", of: minf, in: moovData) else { continue }
+            for table in try pieces(moovData, in: (stbl.start + 8)..<(stbl.start + stbl.size))
+            where table.type == "stco" || table.type == "co64" {
+                let wide = table.type == "co64"
+                let width = wide ? 8 : 4
+                let n = be32(moovData, table.start + 12)
+                for i in 0..<n {
+                    let at = table.start + 16 + width * i
+                    var v = 0
+                    for k in 0..<width { v = v << 8 | Int(moovData[moovData.startIndex + at + k]) }
+                    if v >= end { v -= moov.size }
+                    put(&moovData, UInt64(v), at: at, bytes: width)
+                }
+            }
+        }
+        var out = Data(d[d.startIndex..<(d.startIndex + moov.start)])
+        out.append(d[(d.startIndex + end)...])
+        out.append(moovData)
+        try out.write(to: url)
+    }
+
+    /// Sets the duration stated by `mvhd` and the audio track's `tkhd`, and by that track's
+    /// `mdhd` too when `media` is true, in place. The sound itself is not touched.
+    public static func setMovieDuration(_ url: URL, seconds: Double, media: Bool = false) throws {
+        var d = try Data(contentsOf: url)
+        let top = try pieces(d, in: 0..<d.count)
+        guard let moov = top.first(where: { $0.type == "moov" }),
+              let mvhd = try child("mvhd", of: moov, in: d) else { throw MP4Error.malformed("moov/mvhd") }
+        func ts(_ b: Piece) -> Int {
+            let version = Int(d[d.startIndex + b.start + 8])
+            return be32(d, b.start + 8 + (version == 1 ? 20 : 12))
+        }
+        func set(_ b: Piece, durationAt: Int, scale: Int) {
+            let version = Int(d[d.startIndex + b.start + 8])
+            let at = b.start + 8 + (version == 1 ? durationAt + 8 : durationAt)
+            put(&d, UInt64((seconds * Double(scale)).rounded()), at: at, bytes: version == 1 ? 8 : 4)
+        }
+        let movieScale = ts(mvhd)
+        set(mvhd, durationAt: 16, scale: movieScale)
+        for trak in try pieces(d, in: (moov.start + 8)..<(moov.start + moov.size)) where trak.type == "trak" {
+            guard let mdia = try child("mdia", of: trak, in: d), let hdlr = try child("hdlr", of: mdia, in: d),
+                  be32(d, hdlr.start + 16) == 0x736F756E else { continue }
+            if let tkhd = try child("tkhd", of: trak, in: d) { set(tkhd, durationAt: 20, scale: movieScale) }
+            if media, let mdhd = try child("mdhd", of: mdia, in: d) { set(mdhd, durationAt: 16, scale: ts(mdhd)) }
+        }
+        try d.write(to: url)
+    }
+}
+
+extension Fixtures {
+    /// Changes the channel count written in the AAC configuration (`esds`), in place. Nothing
+    /// else changes, so the file stays readable but claims more channels than it has.
+    public static func setChannelCount(_ url: URL, channels: Int) throws {
+        var d = try Data(contentsOf: url)
+        let marker = Array("esds".utf8)
+        guard let at = (0..<(d.count - 4)).first(where: { Array(d[(d.startIndex + $0)..<(d.startIndex + $0 + 4)]) == marker })
+        else { throw MP4Error.malformed("esds") }
+        var pos = at + 4 + 4 // type, version and flags
+        func descriptor(_ tag: UInt8) throws -> Int {
+            guard d[d.startIndex + pos] == tag else { throw MP4Error.malformed("esds") }
+            pos += 1
+            var len = 0
+            while true {
+                let b = Int(d[d.startIndex + pos])
+                pos += 1
+                len = len << 7 | (b & 0x7f)
+                if b & 0x80 == 0 { break }
+            }
+            return len
+        }
+        _ = try descriptor(3)
+        pos += 3
+        _ = try descriptor(4)
+        pos += 13
+        _ = try descriptor(5)
+        let i = d.startIndex + pos + 1
+        d[i] = (d[i] & 0x87) | UInt8(channels << 3)
+        try d.write(to: url)
+    }
+}

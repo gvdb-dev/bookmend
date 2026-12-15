@@ -11,6 +11,12 @@ struct MappedFile {
         count = data.count
     }
 
+    /// Reads from bytes already in memory (a box being built), with the same checks.
+    init(data: Data) {
+        self.data = data
+        count = data.count
+    }
+
     private func check(_ at: Int, _ n: Int) throws {
         guard at >= 0, n >= 0, at <= count, n <= count - at else {
             throw MP4Error.malformed("read \(n) bytes at \(at) of \(count)")

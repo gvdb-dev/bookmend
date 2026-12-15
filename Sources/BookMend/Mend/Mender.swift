@@ -37,6 +37,10 @@ public enum Mender {
         if only.contains(.silence) {
             try SilenceMend.run(url, dryRun: dryRun, listen: listen, afterChange: afterChange, into: &outcome)
         }
+        if only.contains(.index) || only.contains(.length) {
+            try IndexMend.run(url, index: only.contains(.index), length: only.contains(.length),
+                              dryRun: dryRun, afterChange: afterChange, into: &outcome)
+        }
         return outcome
     }
 }

@@ -21,6 +21,8 @@ public struct PacketTable {
 public struct MP4Audio {
     let topLevel: [Box]
     let moov: Box
+    /// The file this was read from.
+    let source: URL
     public let packets: PacketTable
     public let config: AACConfig?
     public let sampleEntryCount: Int
@@ -49,6 +51,7 @@ public struct MP4Audio {
         if try Boxes.child("mvex", of: moov, in: f) != nil { throw MP4Error.fragmented }
         self.topLevel = top
         self.moov = moov
+        self.source = url
 
         // mvhd
         guard let mvhd = try Boxes.child("mvhd", of: moov, in: f) else { throw MP4Error.malformed("moov/mvhd") }
@@ -56,17 +59,7 @@ public struct MP4Audio {
         movieDuration = Double(mvDur) / Double(mvTS)
 
         // The audio track.
-        var audio: (trak: Box, mdia: Box)?
-        for trak in try Boxes.children(of: moov.body, in: f) where trak.type == "trak" {
-            guard let mdia = try Boxes.child("mdia", of: trak, in: f),
-                  let hdlr = try Boxes.child("hdlr", of: mdia, in: f),
-                  hdlr.body.count >= 12 else { continue }
-            if try f.u32(at: hdlr.body.lowerBound + 8) == 0x736F756E { // "soun"
-                audio = (trak, mdia)
-                break
-            }
-        }
-        guard let audio else { throw MP4Error.noAudioTrack }
+        guard let audio = try Self.audioTrack(of: moov, in: f) else { throw MP4Error.noAudioTrack }
         let base = "moov/trak/mdia"
         guard let mdhd = try Boxes.child("mdhd", of: audio.mdia, in: f) else { throw MP4Error.malformed(base + "/mdhd") }
         let (ts, dur) = try Self.timescaleAndDuration(mdhd, in: f, path: base + "/mdhd")
@@ -199,6 +192,19 @@ public struct MP4Audio {
         packets = PacketTable(offsets: offsets, sizes: sizes, times: times,
                               packetDuration: Double(runs.first?.delta ?? 0) / Double(ts),
                               descriptionIndices: descriptionIndices)
+    }
+
+    /// The first track whose handler is "soun".
+    static func audioTrack(of moov: Box, in f: MappedFile) throws -> (trak: Box, mdia: Box)? {
+        for trak in try Boxes.children(of: moov.body, in: f) where trak.type == "trak" {
+            guard let mdia = try Boxes.child("mdia", of: trak, in: f),
+                  let hdlr = try Boxes.child("hdlr", of: mdia, in: f),
+                  hdlr.body.count >= 12 else { continue }
+            if try f.u32(at: hdlr.body.lowerBound + 8) == 0x736F756E { // "soun"
+                return (trak, mdia)
+            }
+        }
+        return nil
     }
 
     private static func timescaleAndDuration(_ b: Box, in f: MappedFile, path: String) throws -> (Int, UInt64) {
