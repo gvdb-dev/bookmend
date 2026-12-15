@@ -43,18 +43,20 @@ public enum Parts {
             .sorted { naturalLess($0.lastPathComponent, $1.lastPathComponent) }
     }
 
+    /// The comparison players use for names: localized, without case or width, and never
+    /// "equal" for different strings. The natural order adds digit runs read as numbers.
+    private static let plainOptions: String.CompareOptions = [.caseInsensitive, .widthInsensitive, .forcedOrdering]
+
     /// Digit runs compare as numbers: "Track 2" before "Track 10".
     static func naturalLess(_ a: String, _ b: String) -> Bool {
-        let r = a.localizedStandardCompare(b)
+        let r = a.compare(b, options: plainOptions.union(.numeric), range: nil, locale: Locale.current)
         return r == .orderedSame ? a < b : r == .orderedAscending
     }
 
-    /// What a plain sort of the names does, as a simple player would: the same localized,
-    /// case-insensitive comparison as `naturalLess` but without reading digit runs as numbers,
-    /// so only digit runs can make the two differ.
+    /// What a plain sort of the names does, as a simple player would: exactly the comparison
+    /// of `naturalLess` without `.numeric`, so only digit runs can make the two differ.
     static func plainLess(_ a: String, _ b: String) -> Bool {
-        let r = a.compare(b, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
-                          range: nil, locale: Locale.current)
+        let r = a.compare(b, options: plainOptions, range: nil, locale: Locale.current)
         return r == .orderedSame ? a < b : r == .orderedAscending
     }
 
@@ -123,7 +125,11 @@ public enum Parts {
         var out: [(Part, Part)] = []
         for (_, group) in bySize where group.count > 1 {
             var byHash: [String: [Part]] = [:]
-            for p in group { byHash[try soundHash(p.url), default: []].append(p) }  // natural order is kept
+            for p in group {  // natural order is kept
+                do { byHash[try soundHash(p.url), default: []].append(p) } catch {
+                    throw PartsError.unreadable(p.name, Mender.reason(error))
+                }
+            }
             for (_, same) in byHash where same.count > 1 {
                 let kept = same.first { !hasCopySuffix($0.name) } ?? same[0]
                 for p in same where p.name != kept.name { out.append((p, kept)) }

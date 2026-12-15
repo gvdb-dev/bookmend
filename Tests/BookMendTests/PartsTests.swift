@@ -346,7 +346,7 @@ private struct Injected: Error {}
     try mp3(dir, "2 - A.mp3", frames: 12, track: "1")
     try mp3(dir, "C.mp3", frames: 13, track: "3")
     let originals = try names(dir)
-    #expect(throws: PartsError.self) {
+    #expect(throws: PartsError.failed("The mend failed (\(Injected().localizedDescription)). Everything was put back.")) {
         try Mender.mendParts(in: dir, order: .tracks, dryRun: false) { stage in
             if stage == .beforeFinal(1) { throw Injected() }
         }
@@ -392,7 +392,11 @@ private struct Injected: Error {}
     try mp3(dir, "A.mp3", frames: 12)
     let out = try Mender.mendParts(in: dir, order: .names, dryRun: false)
     try FileManager.default.removeItem(at: dir.appendingPathComponent("2 - B.mp3"))
-    #expect(throws: PartsError.self) { try Mender.unmendParts(in: dir) }
+    let journal = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: out.undoFile!))
+    let temp = journal.renames.first { $0.from == "B.mp3" }!.temp
+    #expect(throws: PartsError.stranded(["B.mp3 cannot be found, neither as \(temp) nor as 2 - B.mp3"])) {
+        try Mender.unmendParts(in: dir)
+    }
     #expect(try names(dir) == ["A.mp3"])
     #expect(FileManager.default.fileExists(atPath: out.undoFile!.path))
 }
@@ -448,4 +452,115 @@ private struct Injected: Error {}
     try mp3(dir, "2\u{2014}Two.mp3", frames: 12)
     _ = try Mender.mendParts(in: dir, order: .names, dryRun: false)
     #expect(try names(dir) == ["1 - One.mp3", "2 - Two.mp3"])
+}
+
+@Test func nonASCIITextBeforePaddedNumbersIsInOrder() throws {
+    // A literal sort puts "\u{d8}st" after "Zed" and the Ukrainian "\u{491}" after "\u{42f}". (The file system
+    // may hand names back decomposed, so accents are also tested on strings below.)
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "\u{c9}t\u{e9} 01.mp3", frames: 11)
+    try mp3(dir, "Fin 02.mp3", frames: 12)
+    try mp3(dir, "\u{d8}st 03.mp3", frames: 13)
+    try mp3(dir, "Zed 04.mp3", frames: 14)
+    try mp3(dir, "\u{491}\u{430}\u{43d}\u{43e}\u{43a} 05.mp3", frames: 15)
+    try mp3(dir, "\u{42f}\u{431}\u{43b}\u{443}\u{43a}\u{43e} 06.mp3", frames: 16)
+    #expect(try Parts.findings(in: dir).isEmpty)
+}
+
+@Test func sameWordInNFCAndNFDDifferingOnlyInDigitsIsInOrder() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "Caf\u{e9} 01.mp3", frames: 11)
+    try mp3(dir, "Cafe\u{301} 02.mp3", frames: 12)
+    try mp3(dir, "Caf\u{e9} 10.mp3", frames: 13)
+    #expect(try Parts.findings(in: dir).isEmpty)
+}
+
+@Test func unpaddedNonASCIINamesAreStillFlagged() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    for i in [1, 2, 10] { try mp3(dir, "\u{413}\u{43b}\u{430}\u{432}\u{430} \(i).mp3", frames: 10 + i) }
+    #expect(try Parts.findings(in: dir).map(\.fault) == [.partsOrder])
+}
+
+@Test func namesStartingWithOtherDigitsKeepTheirText() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "\u{56db}\u{5b63}.mp3", frames: 11)
+    _ = try Mender.mendParts(in: dir, order: .names, dryRun: false)
+    #expect(try names(dir) == ["1 - \u{56db}\u{5b63}.mp3"])
+}
+
+// MARK: Undo when a name has been taken
+
+@Test func undoLeavesAPartInViewWhenItsOldNameIsTaken() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "A.mp3", frames: 11)
+    try mp3(dir, "B.mp3", frames: 12)
+    try mp3(dir, "C.mp3", frames: 13)
+    let out = try Mender.mendParts(in: dir, order: .names, dryRun: false)
+    let theirs = Data("the user's own file".utf8)
+    try theirs.write(to: dir.appendingPathComponent("B.mp3"))
+    do {
+        try Mender.unmendParts(in: dir)
+        Issue.record("should have thrown")
+    } catch let e as PartsError {
+        #expect(e == .stranded(["B.mp3 was not put back and stays as 2 - B.mp3, because the name B.mp3 is now used by another file"]))
+    }
+    #expect(try names(dir) == ["2 - B.mp3", "A.mp3", "B.mp3", "C.mp3"])
+    #expect(try Data(contentsOf: dir.appendingPathComponent("B.mp3")) == theirs)
+    let journal = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: out.undoFile!))
+    #expect(journal.renames.map(\.from) == ["B.mp3"])
+}
+
+@Test func undoOfACycleStillWorks() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "1 - B.mp3", frames: 11, track: "2")
+    try mp3(dir, "2 - A.mp3", frames: 12, track: "1")
+    _ = try Mender.mendParts(in: dir, order: .tracks, dryRun: false)
+    try Mender.unmendParts(in: dir)
+    #expect(try names(dir) == ["1 - B.mp3", "2 - A.mp3"])
+}
+
+@Test func undoFileFromAnotherVersionIsRefused() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try Data(#"{"version": 1, "renames": []}"#.utf8).write(to: dir.appendingPathComponent(".bookmend-parts-undo.json"))
+    #expect(throws: PartsError.failed("This undo file is from another version of BookMend.")) { try Mender.unmendParts(in: dir) }
+    try Data("nonsense".utf8).write(to: dir.appendingPathComponent(".bookmend-parts-undo.json"))
+    #expect(throws: PartsError.failed("There is no readable undo file in this folder.")) { try Mender.unmendParts(in: dir) }
+}
+
+@Test func trashedFileWithUnknownLocationIsReportedAndKept() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let record = PartsUndoFile(phase: .toFinal, renames: [],
+                               trashed: [.init(name: "x.mp3", trashURL: nil, note: "moved to the Trash, location unknown")])
+    try JSONEncoder().encode(record).write(to: dir.appendingPathComponent(".bookmend-parts-undo.json"))
+    let notes = try Mender.unmendParts(in: dir)
+    #expect(notes == ["x.mp3 was moved to the Trash, location unknown, so it was not put back."])
+    #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent(".bookmend-parts-undo.json").path))
+}
+
+@Test func plainAndNaturalSortingAgreeWhenOnlyDigitRunsDiffer() {
+    let nfc = "Caf\u{e9}", nfd = "Cafe\u{301}"
+    let lists: [[String]] = [
+        ["\u{c9}t\u{e9} 01.mp3", "Fin 02.mp3"],
+        ["\u{d8}st 01.mp3", "Zed 02.mp3"],
+        ["\u{401}\u{436} 01.mp3", "\u{416}\u{443}\u{43a} 02.mp3"],
+        ["\u{491}\u{430}\u{43d}\u{43e}\u{43a} 01.mp3", "\u{42f}\u{431}\u{43b}\u{443}\u{43a}\u{43e} 02.mp3"],
+        ["\(nfc) 01.mp3", "\(nfd) 02.mp3", "\(nfc) 10.mp3"],
+        ["\(nfd) 01.mp3", "\(nfc) 02.mp3", "\(nfd) 10.mp3"],
+    ]
+    for list in lists {
+        #expect(list.sorted(by: Parts.plainLess) == list, "\(list)")
+        #expect(list.sorted(by: Parts.naturalLess) == list, "\(list)")
+    }
+    // Only digit runs separate the two orders.
+    let digits = ["Track 10.mp3", "Track 2.mp3"]
+    #expect(digits.sorted(by: Parts.plainLess) == digits)
+    #expect(digits.sorted(by: Parts.naturalLess) == digits.reversed())
 }

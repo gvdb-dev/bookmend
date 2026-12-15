@@ -58,7 +58,12 @@ public enum PartsError: Error, Equatable, LocalizedError {
 struct PartsUndoFile: Codable, Equatable {
     struct Rename: Codable, Equatable { var from: String; var temp: String; var to: String }
     /// `trashURL` is nil until the file has been moved to the Trash.
-    struct Trashed: Codable, Equatable { var name: String; var trashURL: String? }
+    struct Trashed: Codable, Equatable {
+        var name: String
+        var trashURL: String?
+        /// Set when the file was moved to the Trash but the system did not say where.
+        var note: String?
+    }
     /// planned: nothing moved. toTemp: files are at their old or temporary names.
     /// toFinal: files are at their temporary or final names.
     enum Phase: String, Codable { case planned, toTemp, toFinal }
@@ -101,9 +106,7 @@ extension Mender {
             }
         }
         let extras: [String]
-        do { extras = try Parts.duplicates(parts).map(\.extra.name) } catch {
-            throw PartsError.unreadable(folder.lastPathComponent, Self.reason(error))
-        }
+        extras = try Parts.duplicates(parts).map(\.extra.name)
         let kept = parts.filter { !extras.contains($0.name) }
         let ordered = try sorted(kept, by: order)
 
@@ -141,6 +144,7 @@ extension Mender {
                 var result: NSURL?
                 try fm.trashItem(at: folder.appendingPathComponent(record.trashed[i].name), resultingItemURL: &result)
                 record.trashed[i].trashURL = (result as URL?)?.absoluteString
+                if record.trashed[i].trashURL == nil { record.trashed[i].note = "moved to the Trash, location unknown" }
                 try write(record, to: undoURL)
             }
             try hook?(.afterTrash)
@@ -182,10 +186,18 @@ extension Mender {
     public static func unmendParts(in folder: URL) throws -> [String] {
         let fm = FileManager.default
         let undoURL = folder.appendingPathComponent(partsUndoName)
+        struct Version: Decodable { var version: Int }
         let record: PartsUndoFile
+        let data: Data
+        let version: Int
         do {
-            record = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: undoURL))
+            data = try Data(contentsOf: undoURL)
+            version = try JSONDecoder().decode(Version.self, from: data).version
         } catch {
+            throw PartsError.failed("There is no readable undo file in this folder.")
+        }
+        guard version == 2 else { throw PartsError.failed("This undo file is from another version of BookMend.") }
+        do { record = try JSONDecoder().decode(PartsUndoFile.self, from: data) } catch {
             throw PartsError.failed("There is no readable undo file in this folder.")
         }
         let back = restore(record, in: folder)
@@ -214,34 +226,60 @@ extension Mender {
         var notes: [String] = []
 
         // Where each part is now. The phase says which names to look under.
-        var atTemp: [PartsUndoFile.Rename] = []
-        var atFinal: [PartsUndoFile.Rename] = []
-        for r in record.renames {
-            if record.phase == .planned { continue }
-            if exists(r.temp) { atTemp.append(r); continue }
+        struct Located { var rename: PartsUndoFile.Rename; var current: String; var hidden: Bool }
+        var moving: [Located] = []
+        for r in record.renames where record.phase != .planned {
+            if exists(r.temp) { moving.append(Located(rename: r, current: r.temp, hidden: true)); continue }
             let other = record.phase == .toTemp ? r.from : r.to
             if exists(other) {
-                if record.phase == .toFinal { atFinal.append(r) }
+                if record.phase == .toFinal { moving.append(Located(rename: r, current: r.to, hidden: false)) }
             } else {
                 stranded.append("\(r.from) cannot be found, neither as \(r.temp) nor as \(other)")
                 remaining.renames.append(r)
             }
         }
+        // A part whose old name has been taken since stays where it is. Names this undo frees
+        // (the final names of parts it moves) count as free, so cycles still work.
+        var blocked: [Located] = []
+        while true {
+            let freed = Set(moving.filter { !$0.hidden }.map { $0.current.lowercased() })
+            let now = moving.filter { exists($0.rename.from) && !freed.contains($0.rename.from.lowercased()) }
+            if now.isEmpty { break }
+            blocked += now
+            moving.removeAll { m in now.contains { $0.rename == m.rename } }
+        }
         // Two phases, as the mend did: finals to temporary names, then temporary names to old names.
-        for r in atFinal {
-            do { try fm.moveItem(at: url(r.to), to: url(r.temp)); atTemp.append(r) } catch {
+        var atTemp = moving.filter(\.hidden)
+        for m in moving where !m.hidden {
+            let r = m.rename
+            do { try fm.moveItem(at: url(r.to), to: url(r.temp)); atTemp.append(m) } catch {
                 stranded.append("\(r.from) is at \(r.to) and should be at \(r.from) (\(reason(error)))")
                 remaining.renames.append(r)
             }
         }
-        for r in atTemp {
+        for m in atTemp {
+            let r = m.rename
             do { try fm.moveItem(at: url(r.temp), to: url(r.from)) } catch {
                 stranded.append("\(r.from) is at \(r.temp) and should be at \(r.from) (\(reason(error)))")
                 remaining.renames.append(r)
             }
         }
+        for m in blocked {
+            let r = m.rename
+            remaining.renames.append(r)
+            var where_ = m.current
+            if m.hidden, record.phase == .toFinal, !exists(r.to), (try? fm.moveItem(at: url(r.temp), to: url(r.to))) != nil {
+                where_ = r.to
+            }
+            stranded.append("\(r.from) was not put back and stays as \(where_), because the name \(r.from) is now used by another file")
+        }
 
         for t in record.trashed {
+            if t.trashURL == nil, let note = t.note {
+                notes.append("\(t.name) was \(note), so it was not put back.")
+                remaining.trashed.append(t)
+                continue
+            }
             guard let text = t.trashURL else { continue }  // never trashed
             guard let from = URL(string: text), fm.fileExists(atPath: from.path) else {
                 notes.append("\(t.name) is no longer in the Trash, so it was not put back.")
@@ -266,7 +304,7 @@ extension Mender {
         try encoder.encode(record).write(to: url, options: .atomic)
     }
 
-    private static func reason(_ error: Error) -> String {
+    static func reason(_ error: Error) -> String {
         (error as? PartsError)?.errorDescription ?? (error as? MP4Error).map { "not a readable MP4 file: \($0)" }
             ?? (error as? MP3Error).map { "not a readable MP3 file: \($0)" } ?? error.localizedDescription
     }
@@ -288,7 +326,7 @@ extension Mender {
     /// The name without its leading number and the separator after it; the whole name when
     /// nothing else is left.
     private static func restOfName(_ stem: String) -> String {
-        let digits = stem.prefix { $0.wholeNumberValue != nil }
+        let digits = stem.prefix { $0.unicodeScalars.allSatisfy { $0.properties.generalCategory == .decimalNumber } }
         guard !digits.isEmpty else { return stem }
         let rest = stem.dropFirst(digits.count).drop { " .-_\u{2013}\u{2014}".contains($0) }
         return rest.isEmpty ? stem : String(rest)
