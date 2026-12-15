@@ -79,3 +79,51 @@ extension Fixtures {
         return out
     }
 }
+
+extension Fixtures {
+    /// Adds a second, identical `stsd` sample entry to an AVAudioFile-written M4A. The entry
+    /// is copied and appended, the count is bumped, the sizes of stsd and its parents grow,
+    /// and the `free` box after `moov` shrinks by the same amount, so no chunk offset moves.
+    public static func addSecondSampleEntry(_ url: URL) throws {
+        var data = try Data(contentsOf: url)
+        func u32(_ at: Int) -> Int {
+            Int(data[at]) << 24 | Int(data[at + 1]) << 16 | Int(data[at + 2]) << 8 | Int(data[at + 3])
+        }
+        func put(_ v: Int, at: Int) {
+            for i in 0..<4 { data[at + i] = UInt8((v >> (24 - 8 * i)) & 0xFF) }
+        }
+        func find(_ type: String, in range: Range<Int>) throws -> (start: Int, size: Int) {
+            var pos = range.lowerBound
+            while pos + 8 <= range.upperBound {
+                let size = u32(pos)
+                guard size >= 8, pos + size <= range.upperBound else { break }
+                if String(decoding: data[pos + 4..<pos + 8], as: UTF8.self) == type { return (pos, size) }
+                pos += size
+            }
+            throw MP4Error.malformed("fixture: no \(type)")
+        }
+        var parents: [Int] = []
+        var range = 0..<data.count
+        for name in ["moov", "trak", "mdia", "minf", "stbl", "stsd"] {
+            let b = try find(name, in: range)
+            parents.append(b.start)
+            range = (b.start + 8)..<(b.start + b.size)
+        }
+        let moov = (start: parents[0], size: u32(parents[0]))
+        let stsd = parents[5]
+        let entryStart = stsd + 16
+        let entrySize = u32(entryStart)
+        let entry = Data(data[entryStart..<entryStart + entrySize])
+        let free = try find("free", in: (moov.start + moov.size)..<data.count)
+        guard free.start == moov.start + moov.size, free.size >= 8 + entrySize else {
+            throw MP4Error.malformed("fixture: no room in free")
+        }
+        put(u32(stsd + 12) + 1, at: stsd + 12)
+        for p in parents { put(u32(p) + entrySize, at: p) }
+        data.insert(contentsOf: entry, at: entryStart + entrySize)
+        let freeStart = free.start + entrySize
+        put(free.size - entrySize, at: freeStart)
+        data.removeSubrange((freeStart + free.size - entrySize)..<(freeStart + free.size))
+        try data.write(to: url)
+    }
+}
