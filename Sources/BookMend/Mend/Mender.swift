@@ -1,0 +1,256 @@
+import Foundation
+
+public enum Mend: String, Codable, Sendable, CaseIterable {
+    case silence, index, length, chapters, parts, reencode
+}
+
+public struct MendOutcome {
+    public var mended: [Fault]
+    public var refused: [(Fault, String)]
+    public var undo: UndoRecord?
+
+    public init(mended: [Fault] = [], refused: [(Fault, String)] = [], undo: UndoRecord? = nil) {
+        self.mended = mended
+        self.refused = refused
+        self.undo = undo
+    }
+}
+
+/// The one entry point for changing a file's contents. Every mend goes through `SafeUpdate`.
+public enum Mender {
+    public static func mend(
+        _ url: URL,
+        only: Set<Mend> = Set(Mend.allCases).subtracting([.reencode, .parts]),
+        dryRun: Bool = false,
+        listen: ListenResult? = nil
+    ) throws -> MendOutcome {
+        var outcome = MendOutcome()
+        if only.contains(.silence) {
+            try SilenceMend.run(url, dryRun: dryRun, listen: listen, into: &outcome)
+        }
+        return outcome
+    }
+}
+
+/// Replaces damaged sound with silence of exactly the same size, so nothing moves.
+enum SilenceMend {
+    /// One replaced byte range: where it is, what it held, what goes there.
+    struct Edit {
+        let offset: Int
+        let original: Data
+        let replacement: Data
+    }
+
+    /// What to verify afterwards: the units (packets or frames) replaced, by index.
+    struct Plan {
+        var edits: [Edit]
+        var replaced: [Int]
+        var layout: Layout
+    }
+
+    /// The structure of the file that must be identical after the mend.
+    enum Layout {
+        case mp4(offsets: [Int], sizes: [Int], times: [Double], config: AACConfig)
+        case mp3(offsets: [Int], sizes: [Int], times: [Double], sampleRate: Int, channels: Int)
+    }
+
+    private static let widen = 1.0
+    /// Units decoded before a widened span, so priming and the bit reservoir are behind us.
+    private static let lead = 12
+    private static let notListened = "the sound could not be listened through"
+
+    static func run(_ url: URL, dryRun: Bool, listen: ListenResult?, into outcome: inout MendOutcome) throws {
+        let ext = url.pathExtension.lowercased()
+        guard ext == "m4b" || ext == "m4a" || ext == "mp3" else { return }
+        let result = try listen ?? ListenThrough.findings(for: url)
+        let isMP3 = ext == "mp3"
+        let hasDamage = !result.damagedPackets.isEmpty
+
+        let plan: Plan?
+        if isMP3 {
+            if hasDamage && !result.listened {
+                outcome.refused.append((.soundDamaged, notListened))
+                return
+            }
+            plan = try planMP3(url, damaged: result.damagedPackets)
+        } else {
+            guard hasDamage else { return }
+            if !result.listened {
+                outcome.refused.append((.soundDamaged, notListened))
+                return
+            }
+            switch try planMP4(url, damaged: result.damagedPackets) {
+            case .refused(let why):
+                outcome.refused.append((.soundDamaged, why))
+                return
+            case .plan(let p):
+                plan = p
+            }
+        }
+        guard let plan, !plan.edits.isEmpty else { return }
+        outcome.mended.append(.soundDamaged)
+        if dryRun { return }
+
+        let name = url.lastPathComponent
+        let before = try SafeUpdate.sha256(of: url)
+        let size = try MappedFile(url).count
+        var after = ""
+        try SafeUpdate.update(url, change: { copy in
+            let handle = try FileHandle(forUpdating: copy)
+            defer { try? handle.close() }
+            for edit in plan.edits {
+                try handle.seek(toOffset: UInt64(edit.offset))
+                try handle.write(contentsOf: edit.replacement)
+            }
+        }, verify: { copy in
+            try check(copy, plan: plan, originalSize: size)
+            after = try SafeUpdate.sha256(of: copy)
+        })
+        outcome.undo = UndoRecord(
+            fileName: name, sha256Before: before, sha256After: after, originalLayout: nil,
+            soundChanges: plan.edits.map { SoundChange(offset: $0.offset, original: $0.original) })
+    }
+
+    // MARK: Planning
+
+    private enum MP4Plan {
+        case plan(Plan)
+        case refused(String)
+    }
+
+    private static func planMP4(_ url: URL, damaged: [Int]) throws -> MP4Plan {
+        let mp4 = try MP4Audio(url)
+        guard let config = mp4.config else { return .refused("the sound is not AAC") }
+        if config.objectType == 5 || config.objectType == 29 { return .refused("HE-AAC is not mended yet") }
+        let table = mp4.packets
+        let file = try MappedFile(url)
+        var edits: [Edit] = []
+        var replaced: [Int] = []
+        for i in Set(damaged).sorted() {
+            guard i >= 0, i < table.sizes.count else { throw MP4Error.malformed("packet \(i)") }
+            if table.descriptionIndices[i] != 1 { continue }
+            guard let silent = AACSilence.frame(channels: config.channels, size: table.sizes[i]) else {
+                return .refused("packet \(i) is too small to hold silence")
+            }
+            let range = table.offsets[i]..<(table.offsets[i] + table.sizes[i])
+            edits.append(Edit(offset: range.lowerBound, original: try file.bytes(range), replacement: silent))
+            replaced.append(i)
+        }
+        return .plan(Plan(edits: edits, replaced: replaced,
+                          layout: .mp4(offsets: table.offsets, sizes: table.sizes, times: table.times, config: config)))
+    }
+
+    private static func planMP3(_ url: URL, damaged: [Int]) throws -> Plan {
+        let mp3 = try MP3Audio(url)
+        let file = try MappedFile(url)
+        let frames = mp3.frames
+        var edits: [Edit] = []
+        var replaced: [Int] = []
+        var lastEnd = 0
+        let bad = Set(damaged).sorted()
+        for i in bad where i < 0 || i >= frames.count { throw MP3Error.noFrames }
+        // Walk the frames in order: a damaged frame is replaced, and so is every later frame
+        // whose main data starts, going back by main_data_begin, before the end of the last
+        // frame replaced (it would read from the silence).
+        var next = 0
+        for (index, f) in frames.enumerated() {
+            var replace = false
+            if next < bad.count, bad[next] == index {
+                replace = true
+                next += 1
+            } else if f.mainDataBegin > 0 {
+                let mainStart = f.offset + 4 + (f.hasCRC ? 2 : 0) + f.sideInfoSize
+                replace = mainStart - f.mainDataBegin < lastEnd
+            }
+            if replace {
+                edits.append(Edit(offset: f.offset, original: try file.bytes(f.offset..<(f.offset + f.size)),
+                                  replacement: MP3Silence.frame(like: f, in: file)))
+                replaced.append(index)
+                lastEnd = f.offset + f.size
+            }
+        }
+        for j in mp3.junk {
+            let original = try file.bytes(j)
+            if original.allSatisfy({ $0 == 0 }) { continue }
+            edits.append(Edit(offset: j.lowerBound, original: original, replacement: Data(count: j.count)))
+        }
+        edits.sort { $0.offset < $1.offset }
+        return Plan(edits: edits, replaced: replaced,
+                    layout: .mp3(offsets: frames.map(\.offset), sizes: frames.map(\.size), times: frames.map(\.time),
+                                 sampleRate: mp3.sampleRate, channels: mp3.channels))
+    }
+
+    // MARK: Verifying
+
+    struct VerifyError: Error, CustomStringConvertible {
+        let description: String
+        init(_ d: String) { description = d }
+    }
+
+    static func check(_ copy: URL, plan: Plan, originalSize: Int) throws {
+        let file = try MappedFile(copy)
+        guard file.count == originalSize else { throw VerifyError("the mended copy changed size") }
+        for edit in plan.edits {
+            guard try file.bytes(edit.offset..<(edit.offset + edit.replacement.count)) == edit.replacement else {
+                throw VerifyError("the mended copy does not hold the silence")
+            }
+        }
+        switch plan.layout {
+        case let .mp4(offsets, sizes, times, config):
+            let table = try MP4Audio(copy).packets
+            guard table.offsets == offsets, table.sizes == sizes, table.times == times else {
+                throw VerifyError("the packets moved")
+            }
+            if plan.replaced.isEmpty { return }
+            let ranges = widened(plan.replaced, times: times)
+            for range in ranges {
+                let decoder = try PacketDecoder(aac: config)
+                for i in max(0, range.lowerBound - lead)..<range.upperBound where table.descriptionIndices[i] == 1 {
+                    let result = decoder.decode(try file.bytes(offsets[i]..<(offsets[i] + sizes[i])))
+                    if case .damaged = result, i >= range.lowerBound {
+                        throw VerifyError("the mended copy still fails to decode at packet \(i)")
+                    }
+                }
+            }
+        case let .mp3(offsets, sizes, times, sampleRate, channels):
+            let audio = try MP3Audio(copy)
+            guard audio.frames.map(\.offset) == offsets, audio.frames.map(\.size) == sizes,
+                  audio.frames.map(\.time) == times else { throw VerifyError("the frames moved") }
+            if plan.replaced.isEmpty { return }
+            for range in widened(plan.replaced, times: times) {
+                let decoder = try PacketDecoder(mp3SampleRate: sampleRate, channels: channels)
+                for i in max(0, range.lowerBound - lead)..<range.upperBound {
+                    let result = decoder.decode(try file.bytes(offsets[i]..<(offsets[i] + sizes[i])))
+                    if case .damaged = result, i >= range.lowerBound {
+                        throw VerifyError("the mended copy still fails to decode at frame \(i)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each run of replaced units widened by `widen` seconds each side, overlapping ranges joined.
+    private static func widened(_ replaced: [Int], times: [Double]) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        for i in replaced {
+            let lo = firstIndex(atOrAfter: times[i] - widen, in: times)
+            let hi = firstIndex(atOrAfter: times[i] + widen, in: times) + 1
+            let r = lo..<min(times.count, max(hi, i + 1))
+            if let last = ranges.last, r.lowerBound <= last.upperBound {
+                ranges[ranges.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else {
+                ranges.append(r)
+            }
+        }
+        return ranges
+    }
+
+    private static func firstIndex(atOrAfter t: Double, in times: [Double]) -> Int {
+        var lo = 0, hi = times.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if times[mid] < t { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+}

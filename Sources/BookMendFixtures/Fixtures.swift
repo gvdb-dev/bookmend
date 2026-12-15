@@ -180,3 +180,21 @@ extension Fixtures {
                          })
     }
 }
+
+extension Fixtures {
+    /// Overwrites the side info and main data of each MP3 frame in the range with 0xFF bytes
+    /// (the header stays, so the frame is still found), in place.
+    public static func corruptMP3(_ url: URL, frames range: Range<Int>) throws {
+        let frames = try MP3Audio(url).frames
+        guard range.lowerBound >= 0, range.upperBound <= frames.count else {
+            throw MP3Error.noFrames
+        }
+        let handle = try FileHandle(forUpdating: url)
+        defer { try? handle.close() }
+        for i in range {
+            let f = frames[i]
+            try handle.seek(toOffset: UInt64(f.offset + 4))
+            try handle.write(contentsOf: Data(repeating: 0xFF, count: f.size - 4))
+        }
+    }
+}

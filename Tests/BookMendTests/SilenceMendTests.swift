@@ -1,0 +1,208 @@
+import Foundation
+import Testing
+@testable import BookMend
+import BookMendFixtures
+
+private func tempURL(_ name: String) -> URL {
+    FileManager.default.temporaryDirectory.appendingPathComponent("bookmend-\(UUID().uuidString)-\(name)")
+}
+
+private func aac(seconds: Double = 30, corrupting ranges: [Range<Int>] = [], heAAC: Bool = false) throws -> URL {
+    let url = tempURL("mend.m4a")
+    try Fixtures.makeAAC(at: url, seconds: seconds, heAAC: heAAC)
+    for r in ranges { try Fixtures.corrupt(url, packets: r) }
+    return url
+}
+
+private func mp3(frames: Int = 100, mainDataBegin: [Int: Int] = [:], junkAfter: [Int: Int] = [:]) throws -> URL {
+    let url = tempURL("mend.mp3")
+    try Fixtures.makeMP3(frames: frames, mainDataBegin: mainDataBegin, junkAfter: junkAfter).write(to: url)
+    return url
+}
+
+private func clean(_ url: URL) throws -> Bool {
+    let r = try ListenThrough.findings(for: url)
+    return r.listened && r.findings.isEmpty && r.damagedPackets.isEmpty
+}
+
+@Test func silencedFileDecodesCleanly() throws {
+    let url = try aac(corrupting: [200..<210])
+    defer { try? FileManager.default.removeItem(at: url) }
+    let before = try Data(contentsOf: url)
+    let table = try MP4Audio(url).packets
+    #expect(try !clean(url))
+    let outcome = try Mender.mend(url)
+    #expect(outcome.mended == [.soundDamaged])
+    #expect(outcome.refused.isEmpty)
+    #expect(try clean(url))
+    let after = try Data(contentsOf: url)
+    #expect(after.count == before.count)
+    var inside = Set<Int>()
+    for i in 200..<210 { inside.formUnion(table.offsets[i]..<(table.offsets[i] + table.sizes[i])) }
+    let differing = (0..<before.count).filter { before[$0] != after[$0] }
+    #expect(!differing.isEmpty)
+    #expect(differing.allSatisfy { inside.contains($0) })
+    let tableAfter = try MP4Audio(url).packets
+    #expect(tableAfter.times == table.times)
+    #expect(tableAfter.offsets == table.offsets && tableAfter.sizes == table.sizes)
+    let undo = try #require(outcome.undo)
+    #expect(undo.fileName == url.lastPathComponent)
+    #expect(undo.sha256After == (try SafeUpdate.sha256(of: url)))
+    #expect(undo.originalLayout == nil)
+}
+
+@Test func undoGivesTheOriginalBack() throws {
+    let url = try aac(corrupting: [200..<210])
+    defer { try? FileManager.default.removeItem(at: url) }
+    let before = try Data(contentsOf: url)
+    let shaBefore = try SafeUpdate.sha256(of: url)
+    let outcome = try Mender.mend(url)
+    let undo = try #require(outcome.undo)
+    #expect(undo.sha256Before == shaBefore)
+    try Undo.revert(url, with: undo)
+    #expect(try Data(contentsOf: url) == before)
+}
+
+@Test func firstAndLastPacket() throws {
+    let url = tempURL("ends.m4a")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.makeAAC(at: url, seconds: 10)
+    let n = try MP4Audio(url).packets.sizes.count
+    try Fixtures.corrupt(url, packets: 0..<2)
+    try Fixtures.corrupt(url, packets: (n - 2)..<n)
+    let outcome = try Mender.mend(url)
+    #expect(outcome.mended == [.soundDamaged])
+    #expect(try clean(url))
+}
+
+@Test func heAACIsRefused() throws {
+    let url = try aac(seconds: 20, corrupting: [100..<105], heAAC: true)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let before = try Data(contentsOf: url)
+    let outcome = try Mender.mend(url)
+    #expect(outcome.mended.isEmpty)
+    #expect(outcome.undo == nil)
+    #expect(outcome.refused.count == 1)
+    #expect(outcome.refused.first?.0 == .soundDamaged)
+    #expect(outcome.refused.first?.1 == "HE-AAC is not mended yet")
+    #expect(try Data(contentsOf: url) == before)
+}
+
+@Test func mp3BadFrameAndItsReservoirFollower() throws {
+    let url = try mp3(mainDataBegin: [51: 300])
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.corruptMP3(url, frames: 50..<51)
+    let frames = try MP3Audio(url).frames
+    let before = try Data(contentsOf: url)
+    #expect(try !clean(url))
+    let outcome = try Mender.mend(url)
+    #expect(outcome.mended == [.soundDamaged])
+    #expect(try clean(url))
+    let after = try Data(contentsOf: url)
+    #expect(after.count == before.count)
+    for i in [50, 51] {
+        let f = frames[i]
+        #expect(after[f.offset + 4..<f.offset + f.size].allSatisfy { $0 == 0 })
+    }
+    // Frame 51's side info said main_data_begin 300; the replacement says 0.
+    #expect(after[frames[51].offset + 4] == 0)
+    let undo = try #require(outcome.undo)
+    #expect(undo.soundChanges.map(\.offset) == [frames[50].offset, frames[51].offset])
+    try Undo.revert(url, with: undo)
+    #expect(try Data(contentsOf: url) == before)
+}
+
+@Test func mp3JunkIsZeroed() throws {
+    let url = try mp3(junkAfter: [40: 300])
+    defer { try? FileManager.default.removeItem(at: url) }
+    let junk = try #require(try MP3Audio(url).junk.first)
+    var data = try Data(contentsOf: url)
+    data.replaceSubrange(junk, with: Data(repeating: 0x55, count: junk.count))
+    try data.write(to: url)
+    let timesBefore = try MP3Audio(url).frames.map(\.time)
+    #expect(try MP3Audio(url).junk == [junk])
+    let outcome = try Mender.mend(url)
+    #expect(outcome.mended == [.soundDamaged])
+    let after = try Data(contentsOf: url)
+    #expect(after[junk].allSatisfy { $0 == 0 })
+    #expect(after.count == data.count)
+    #expect(try MP3Audio(url).frames.map(\.time) == timesBefore)
+    let undo = try #require(outcome.undo)
+    #expect(undo.soundChanges == [SoundChange(offset: junk.lowerBound, original: Data(repeating: 0x55, count: junk.count))])
+    try Undo.revert(url, with: undo)
+    #expect(try Data(contentsOf: url) == data)
+}
+
+@Test func dryRunChangesNothing() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bookmend-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appendingPathComponent("dry.m4a")
+    try Fixtures.makeAAC(at: url, seconds: 30)
+    try Fixtures.corrupt(url, packets: 200..<210)
+    let before = try Data(contentsOf: url)
+    let outcome = try Mender.mend(url, dryRun: true)
+    #expect(outcome.mended == [.soundDamaged])
+    #expect(outcome.undo == nil)
+    #expect(try Data(contentsOf: url) == before)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["dry.m4a"])
+}
+
+@Test func secondMendFindsNothing() throws {
+    let url = try aac(corrupting: [200..<210])
+    defer { try? FileManager.default.removeItem(at: url) }
+    _ = try Mender.mend(url)
+    let once = try Data(contentsOf: url)
+    let again = try Mender.mend(url)
+    #expect(again.mended.isEmpty && again.refused.isEmpty)
+    #expect(again.undo == nil)
+    #expect(try Data(contentsOf: url) == once)
+}
+
+@Test func cleanFileIsUntouched() throws {
+    let url = try aac(seconds: 5)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let outcome = try Mender.mend(url)
+    #expect(outcome.mended.isEmpty && outcome.undo == nil)
+}
+
+@Test func unlistenedDamageIsRefused() throws {
+    let url = try aac(seconds: 10, corrupting: [100..<103])
+    defer { try? FileManager.default.removeItem(at: url) }
+    let before = try Data(contentsOf: url)
+    var listen = try ListenThrough.findings(for: url)
+    listen.listened = false
+    let outcome = try Mender.mend(url, listen: listen)
+    #expect(outcome.mended.isEmpty && outcome.undo == nil)
+    #expect(outcome.refused.first?.1 == "the sound could not be listened through")
+    #expect(try Data(contentsOf: url) == before)
+}
+
+@Test func failedVerifyLeavesTheFileAlone() throws {
+    // A packet too small to hold a silent frame cannot be replaced: refused, file untouched.
+    let url = try aac(seconds: 10, corrupting: [100..<103])
+    defer { try? FileManager.default.removeItem(at: url) }
+    let before = try Data(contentsOf: url)
+    var listen = try ListenThrough.findings(for: url)
+    listen.damagedPackets.append(Int.max)
+    #expect(throws: (any Error).self) { try Mender.mend(url, listen: listen) }
+    #expect(try Data(contentsOf: url) == before)
+}
+
+@Test func verifyRejectsACopyThatStillFailsToDecode() throws {
+    let url = try aac(seconds: 10, corrupting: [100..<103])
+    defer { try? FileManager.default.removeItem(at: url) }
+    let mp4 = try MP4Audio(url)
+    let t = mp4.packets
+    let file = try MappedFile(url)
+    // A "replacement" that is the damage itself: bytes match the plan, the decode must still fail.
+    let edits = try (100..<103).map { i -> SilenceMend.Edit in
+        let bytes = try file.bytes(t.offsets[i]..<(t.offsets[i] + t.sizes[i]))
+        return SilenceMend.Edit(offset: t.offsets[i], original: bytes, replacement: bytes)
+    }
+    let plan = SilenceMend.Plan(edits: edits, replaced: [100, 101, 102],
+                                layout: .mp4(offsets: t.offsets, sizes: t.sizes, times: t.times, config: try #require(mp4.config)))
+    #expect(throws: SilenceMend.VerifyError.self) {
+        try SilenceMend.check(url, plan: plan, originalSize: file.count)
+    }
+}
