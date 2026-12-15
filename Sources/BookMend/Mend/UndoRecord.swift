@@ -3,7 +3,9 @@ import Foundation
 /// One top-level box of the file as it was before a mend, in order.
 /// `stored == nil` means "the same bytes as the current file's top-level box of this type
 /// and occurrence number (the n-th box of that type)"; otherwise the box's whole original
-/// bytes, header included.
+/// bytes, header included. The occurrence number counts every box of that type in the
+/// original layout, stored or not: the second `free` entry is the second `free` of the
+/// current file whether or not the first one is stored.
 public struct UndoBox: Codable, Equatable, Sendable {
     public var type: String
     public var stored: Data?
@@ -68,7 +70,15 @@ public enum Undo {
     /// Replaces the contents of `copy` with the boxes of `layout`, in order.
     private static func rebuild(_ copy: URL, layout: [UndoBox]) throws {
         let rebuilt = copy.appendingPathExtension("rebuild")
-        defer { try? FileManager.default.removeItem(at: rebuilt) }
+        do {
+            try writeRebuilt(rebuilt, from: copy, layout: layout)
+        } catch {
+            if !SafeUpdate.discard(rebuilt) { throw SafeUpdateError.cleanupFailed(rebuilt.path, after: "\(error)") }
+            throw error
+        }
+    }
+
+    private static func writeRebuilt(_ rebuilt: URL, from copy: URL, layout: [UndoBox]) throws {
         guard FileManager.default.createFile(atPath: rebuilt.path, contents: nil) else { throw UndoError.didNotRestore }
         let out = try FileHandle(forWritingTo: rebuilt)
         defer { try? out.close() }
@@ -77,12 +87,12 @@ public enum Undo {
             let boxes = try Boxes.children(of: 0..<current.count, in: current)
             var seen: [String: Int] = [:]
             for entry in layout {
+                let n = seen[entry.type, default: 0]
+                seen[entry.type] = n + 1
                 if let stored = entry.stored {
                     try out.write(contentsOf: stored)
                     continue
                 }
-                let n = seen[entry.type, default: 0]
-                seen[entry.type] = n + 1
                 guard let box = boxes.filter({ $0.type == entry.type }).dropFirst(n).first else {
                     throw UndoError.didNotRestore
                 }
@@ -95,6 +105,7 @@ public enum Undo {
             }
         }
         try out.close()
+        try SafeUpdate.copyAttributes(from: copy, to: rebuilt)
         let fm = FileManager.default
         try fm.removeItem(at: copy)
         try fm.moveItem(at: rebuilt, to: copy)

@@ -179,3 +179,43 @@ private func hidden(in dir: URL) throws -> [String] {
     #expect(try JSONDecoder().decode(UndoRecord.self, from: JSONEncoder().encode(mp3)) == mp3)
     #expect(record.version == 1)
 }
+
+@Test func revertCountsOccurrencesOverTheOriginalLayout() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let ftyp = box("ftyp", Data(count: 8))
+    let freeA = box("free", Data(count: 20))
+    let freeB = box("free", Data((0..<12).map { UInt8($0 + 1) }))
+    let before = ftyp + freeA + freeB
+    let after = ftyp + box("free", Data(count: 4)) + freeB
+    let url = dir.appendingPathComponent("a.m4b")
+    try after.write(to: url)
+    let record = UndoRecord(
+        fileName: "a.m4b", sha256Before: try sha(before, in: dir), sha256After: try SafeUpdate.sha256(of: url),
+        originalLayout: [UndoBox(type: "ftyp"), UndoBox(type: "free", stored: freeA), UndoBox(type: "free")])
+    try Undo.revert(url, with: record)
+    #expect(try Data(contentsOf: url) == before)
+}
+
+@Test func layoutRevertKeepsPermissionsAndAttributes() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let ftyp = box("ftyp", Data(count: 8))
+    let moov = box("moov", Data(count: 16))
+    let mdat = box("mdat", Data(count: 20))
+    let before = ftyp + moov + mdat
+    let url = dir.appendingPathComponent("a.m4b")
+    try (ftyp + mdat + moov).write(to: url)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    #expect(setxattr(url.path, "com.example.tag", "hello", 5, 0, 0) == 0)
+    let record = UndoRecord(
+        fileName: "a.m4b", sha256Before: try sha(before, in: dir), sha256After: try SafeUpdate.sha256(of: url),
+        originalLayout: [UndoBox(type: "ftyp"), UndoBox(type: "moov"), UndoBox(type: "mdat")])
+    try Undo.revert(url, with: record)
+    #expect(try Data(contentsOf: url) == before)
+    let perms = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+    #expect(perms == 0o600)
+    var value = [UInt8](repeating: 0, count: 16)
+    let n = getxattr(url.path, "com.example.tag", &value, 16, 0, 0)
+    #expect(n == 5 && Array(value[0..<5]) == Array("hello".utf8))
+}

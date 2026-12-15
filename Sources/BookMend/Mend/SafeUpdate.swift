@@ -6,8 +6,9 @@ public enum SafeUpdateError: Error, Equatable {
     case notARegularFile(String)
     /// The file or its folder is locked or cannot be written.
     case locked(String)
-    /// The write was abandoned but the working copy could not be deleted (its path).
-    case cleanupFailed(String)
+    /// The write was abandoned but the working copy could not be deleted: its path, and what
+    /// went wrong first.
+    case cleanupFailed(String, after: String)
 }
 
 /// The one way BookMend changes the inside of a user's file:
@@ -46,7 +47,7 @@ public enum SafeUpdate {
             try verify(copy)
             _ = try fm.replaceItemAt(url, withItemAt: copy)
         } catch {
-            try discard(copy)
+            if !discard(copy) { throw SafeUpdateError.cleanupFailed(copy.path, after: "\(error)") }
             throw error
         }
     }
@@ -62,19 +63,37 @@ public enum SafeUpdate {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Deletes the working copy. A copy that has become immutable or read-only is unlocked
-    /// first. If it still cannot be deleted the caller is told where it is.
-    static func discard(_ copy: URL) throws {
+    /// Deletes the working copy, unlocking it first if it has become immutable or read-only.
+    /// Returns false if it is still there.
+    static func discard(_ copy: URL) -> Bool {
         let fm = FileManager.default
         var info = stat()
-        guard lstat(copy.path, &info) == 0 else { return } // never created, or already swapped in
-        if (try? fm.removeItem(at: copy)) != nil { return }
+        guard lstat(copy.path, &info) == 0 else { return true } // never created, or already swapped in
+        if (try? fm.removeItem(at: copy)) != nil { return true }
         _ = chflags(copy.path, 0)
         _ = chmod(copy.path, 0o600)
-        do {
-            try fm.removeItem(at: copy)
-        } catch {
-            throw SafeUpdateError.cleanupFailed(copy.path)
+        return (try? fm.removeItem(at: copy)) != nil
+    }
+
+    /// Copies POSIX permissions and extended attributes from one file to another.
+    static func copyAttributes(from source: URL, to dest: URL) throws {
+        let fm = FileManager.default
+        if let perms = try fm.attributesOfItem(atPath: source.path)[.posixPermissions] {
+            try fm.setAttributes([.posixPermissions: perms], ofItemAtPath: dest.path)
+        }
+        let size = listxattr(source.path, nil, 0, 0)
+        guard size > 0 else { return }
+        var names = [CChar](repeating: 0, count: size)
+        guard listxattr(source.path, &names, size, 0) == size else { throw CocoaError(.fileReadUnknown) }
+        var start = 0
+        while start < size {
+            let name = String(cString: Array(names[start...]))
+            start += name.utf8.count + 1
+            let n = getxattr(source.path, name, nil, 0, 0, 0)
+            guard n >= 0 else { throw CocoaError(.fileReadUnknown) }
+            var value = [UInt8](repeating: 0, count: n)
+            guard getxattr(source.path, name, &value, n, 0, 0) == n,
+                  setxattr(dest.path, name, value, n, 0, 0) == 0 else { throw CocoaError(.fileWriteUnknown) }
         }
     }
 }
