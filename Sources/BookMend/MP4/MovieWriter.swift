@@ -325,7 +325,7 @@ enum MovieWriter {
                     var pos = r.lowerBound
                     while pos < r.upperBound {
                         let end = min(pos + chunk, r.upperBound)
-                        try out.write(contentsOf: try f.bytes(pos..<end))
+                        try autoreleasepool { try out.write(contentsOf: try f.bytes(pos..<end)) }
                         pos = end
                     }
                 }

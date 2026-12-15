@@ -219,3 +219,35 @@ private func hidden(in dir: URL) throws -> [String] {
     let n = getxattr(url.path, "com.example.tag", &value, 16, 0, 0)
     #expect(n == 5 && Array(value[0..<5]) == Array("hello".utf8))
 }
+
+/// The process's physical footprint, which counts what is held in memory and not the clean
+/// pages of a mapped or cached file.
+func physicalFootprint() -> Int {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let result = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    return result == KERN_SUCCESS ? Int(info.phys_footprint) : 0
+}
+
+@Test func hashingALargeFileKeepsMemoryFlat() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("large.m4b")
+    // A sparse file: 1 GiB long, next to nothing on disk, read back as zeros.
+    let size: UInt64 = 1 << 30
+    #expect(FileManager.default.createFile(atPath: url.path, contents: nil))
+    let handle = try FileHandle(forWritingTo: url)
+    try handle.truncate(atOffset: size)
+    try handle.close()
+
+    // Measured in the same synchronous stretch: nothing outside the hash can drain a pool here.
+    let before = physicalFootprint()
+    let hash = try SafeUpdate.sha256(of: url)
+    let grew = physicalFootprint() - before
+    #expect(hash == "49bc20df15e412a64472421e13fe86ff1c5165e18b2afccf160d4dc19fe68a14")
+    #expect(grew < 128 << 20, "the footprint grew by \(grew >> 20) MB while hashing 1 GiB")
+}
