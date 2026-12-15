@@ -57,28 +57,42 @@ enum IndexMend {
         return Plan(fixIndex: fixIndex, fixLength: fixLength, moov: box, original: original)
     }
 
-    /// Writes the new index into the working copy. Returns the original layout for the undo
-    /// record, and whether the index could not be moved because an offset would pass 2^32 (the
-    /// length is still mended then, in place, and a refusal is added to `outcome`).
-    static func apply(_ plan: Plan, to copy: URL, into outcome: inout MendOutcome) throws
+    /// Writes `moov` (the plan's, or one with more changes made to it) into the working copy, in
+    /// front when `fixIndex`. Returns the original layout for the undo record, and whether the
+    /// index could not be moved because an offset would pass 2^32: the `moov` is then still
+    /// written where it is when `mustWrite` (other changes are in it), and a refusal is added
+    /// to `outcome`.
+    static func apply(moov: Data, fixIndex: Bool, mustWrite: Bool, to copy: URL, into outcome: inout MendOutcome) throws
         -> (layout: [UndoBox]?, indexRefused: Bool) {
-        if plan.fixIndex {
+        if fixIndex {
             do {
-                return (try MovieWriter.write(moov: plan.moov, into: copy, placement: .front), false)
+                return (try MovieWriter.write(moov: moov, into: copy, placement: .front), false)
             } catch MP4Error.malformed("stco overflow") {
                 outcome.refused.append((.indexAtEnd, tooLarge))
-                guard plan.fixLength else { return (nil, true) }
+                guard mustWrite else { return (nil, true) }
             }
-            return (try MovieWriter.write(moov: plan.moov, into: copy, placement: .whereItIs), true)
+            return (try MovieWriter.write(moov: moov, into: copy, placement: .whereItIs), true)
         }
-        return (try MovieWriter.write(moov: plan.moov, into: copy, placement: .whereItIs), false)
+        return (try MovieWriter.write(moov: moov, into: copy, placement: .whereItIs), false)
     }
 
     /// The copy must hold the same sound at the same times (silence where `silence` replaced
-    /// it), the same bytes at the start of every chunk of every track, and no longer show the
-    /// faults that were mended.
-    static func check(_ copy: URL, plan: Plan, indexMoved: Bool, source: URL, silence: SilenceMend.Plan?) throws {
-        let original = plan.original
+    /// it), the same bytes at the start of every chunk of every other track, and no longer show
+    /// the faults that were mended. `changedTrack` is a track whose chunks a chapter mend changed.
+    static func check(_ copy: URL, plan: Plan, indexMoved: Bool, source: URL, silence: SilenceMend.Plan?,
+                      changedTrack: Int? = nil) throws {
+        try checkSound(copy, original: plan.original, source: source, silence: silence, changedTrack: changedTrack)
+        let faults = try QuickCheck.findings(for: copy).map(\.fault)
+        if indexMoved, faults.contains(.indexAtEnd) { throw SilenceMend.VerifyError("the index is still at the end") }
+        if plan.fixLength, faults.contains(.wrongLength) { throw SilenceMend.VerifyError("the stated length is still wrong") }
+        if faults.contains(.notHandled) { throw SilenceMend.VerifyError("the mended copy is not handled") }
+    }
+
+    /// Every packet of the copy holds the bytes it held in `source` (or its silence), at the same
+    /// time, and every chunk of every track but the audio and `changedTrack` points at the same
+    /// bytes as before.
+    static func checkSound(_ copy: URL, original: MP4Audio, source: URL, silence: SilenceMend.Plan?,
+                           changedTrack: Int?) throws {
         let after = try MP4Audio(copy)
         let a = original.packets, b = after.packets
         guard a.sizes == b.sizes, a.times == b.times, a.descriptionIndices == b.descriptionIndices,
@@ -97,9 +111,11 @@ enum IndexMend {
         // Every other track (chapters, cover) must still point at the same bytes.
         let oldChunks = try MovieWriter.chunks(in: was, moov: original.moov)
         let newChunks = try MovieWriter.chunks(in: now, moov: after.moov)
-        guard oldChunks.map(\.chunks.count) == newChunks.map(\.chunks.count),
-              oldChunks.map(\.isAudio) == newChunks.map(\.isAudio) else { throw SilenceMend.VerifyError("the chunks changed") }
-        for (t, track) in oldChunks.enumerated() where !track.isAudio {
+        guard oldChunks.count == newChunks.count, oldChunks.map(\.isAudio) == newChunks.map(\.isAudio) else {
+            throw SilenceMend.VerifyError("the chunks changed")
+        }
+        for (t, track) in oldChunks.enumerated() where !track.isAudio && t != changedTrack {
+            guard track.chunks.count == newChunks[t].chunks.count else { throw SilenceMend.VerifyError("the chunks changed") }
             for (c, chunk) in track.chunks.enumerated() {
                 let n = min(chunkHead, chunk.length, was.count - chunk.start)
                 let moved = newChunks[t].chunks[c]
@@ -108,9 +124,5 @@ enum IndexMend {
                 else { throw SilenceMend.VerifyError("chunk \(c) of track \(t) points at other bytes") }
             }
         }
-        let faults = try QuickCheck.findings(for: copy).map(\.fault)
-        if indexMoved, faults.contains(.indexAtEnd) { throw SilenceMend.VerifyError("the index is still at the end") }
-        if plan.fixLength, faults.contains(.wrongLength) { throw SilenceMend.VerifyError("the stated length is still wrong") }
-        if faults.contains(.notHandled) { throw SilenceMend.VerifyError("the mended copy is not handled") }
     }
 }

@@ -5,7 +5,7 @@ public enum QuickCheck {
     /// More than this many seconds between a stated length and the sound is a fault.
     static let tolerance = 1.0
 
-    /// An MP3 has no index or stated length to check, so it has no findings here.
+    /// An MP3 has no index, stated length or chapter list checked here, so it has no findings.
     /// Any extension other than `.m4b`, `.m4a` and `.mp3` throws `MP4Error.notMP4`.
     public static func findings(for url: URL) throws -> [Finding] {
         switch url.pathExtension.lowercased() {
@@ -44,6 +44,8 @@ public enum QuickCheck {
             out.append(Finding(fault: .wrongLength,
                                detail: "says \(Finding.clock(wrong)), sound is \(Finding.clock(sound))", spans: []))
         }
+        out += ChapterList.faults(quickTime: try ChapterList.quickTime(f, mp4), nero: try ChapterList.nero(f, mp4),
+                                  soundDuration: sound)
         return out
     }
 }

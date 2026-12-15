@@ -39,14 +39,17 @@ public enum Mender {
         let movie = wantsMovie
             ? try IndexMend.prepare(url, index: only.contains(.index), length: only.contains(.length), into: &outcome)
             : nil
-        if silence == nil && movie == nil { return outcome }
+        let chapters = only.contains(.chapters) ? try ChapterMend.prepare(url, into: &outcome) : nil
+        if silence == nil && movie == nil && chapters == nil { return outcome }
         if dryRun {
             if silence != nil { outcome.mended.append(.soundDamaged) }
             if let movie { outcome.mended += movie.faults }
+            if let chapters { outcome.mended += chapters.faults }
             return outcome
         }
 
-        // Every selected mend goes into one working copy, one check and one undo record.
+        // Every selected mend goes into one working copy, one check and one undo record. The
+        // chapter changes are made to the same `moov` as the length, then it is placed once.
         let name = url.lastPathComponent
         let before = try SafeUpdate.sha256(of: url)
         let size = try MappedFile(url).count
@@ -56,15 +59,35 @@ public enum Mender {
         do {
             try SafeUpdate.update(url, change: { copy in
                 if let silence { try SilenceMend.apply(silence, to: copy) }
-                if let movie { (layout, indexRefused) = try IndexMend.apply(movie, to: copy, into: &outcome) }
+                if movie != nil || chapters != nil {
+                    var moov = try movie?.moov ?? Self.movieBox(of: copy)
+                    var appended = false
+                    if let chapters {
+                        let (changed, samples) = try ChapterMend.rewrite(moov, plan: chapters, appendAt: try MappedFile(copy).count)
+                        moov = changed
+                        if let samples {
+                            try ChapterMend.append(samples: samples, to: copy)
+                            appended = true
+                        }
+                    }
+                    (layout, indexRefused) = try IndexMend.apply(
+                        moov: moov, fixIndex: movie?.fixIndex ?? false,
+                        mustWrite: movie?.fixLength == true || chapters != nil, to: copy, into: &outcome)
+                    // The appended chapter samples were not in the file before: undo leaves them out.
+                    if appended { layout?.removeLast() }
+                }
                 if silence == nil && layout == nil { throw NothingChanged() }
                 try afterChange?(copy)
             }, verify: { copy in
                 if let silence { try SilenceMend.check(copy, plan: silence, originalSize: size, relocated: layout != nil) }
                 if let movie {
                     try IndexMend.check(copy, plan: movie, indexMoved: movie.fixIndex && !indexRefused,
-                                        source: url, silence: silence)
+                                        source: url, silence: silence, changedTrack: chapters?.changedTrack)
+                } else if let chapters {
+                    try IndexMend.checkSound(copy, original: chapters.original, source: url, silence: silence,
+                                             changedTrack: chapters.changedTrack)
                 }
+                if let chapters { try ChapterMend.check(copy, plan: chapters) }
                 after = try SafeUpdate.sha256(of: copy)
             })
         } catch is NothingChanged {
@@ -74,10 +97,24 @@ public enum Mender {
         if let movie {
             outcome.mended += movie.faults.filter { !($0 == .indexAtEnd && indexRefused) }
         }
+        if let chapters { outcome.mended += chapters.faults }
         outcome.undo = UndoRecord(
             fileName: name, sha256Before: before, sha256After: after, originalLayout: layout,
             soundChanges: silence?.edits.map { SoundChange(offset: $0.offset, original: $0.original) } ?? [])
         return outcome
+    }
+
+    /// What a chapter mend would write: the chosen list, cleaned. Nil when there is nothing to
+    /// mend, the file has no chapter list, or the mend would be refused.
+    public static func plannedChapters(for url: URL) throws -> [Chapter]? {
+        var outcome = MendOutcome()
+        return try ChapterMend.prepare(url, into: &outcome)?.target
+    }
+
+    /// The whole `moov` box of a file, as it is.
+    private static func movieBox(of url: URL) throws -> Data {
+        let moov = try MP4Audio(url).moov
+        return try MappedFile(url).bytes(moov.start..<(moov.start + moov.size))
     }
 
     private struct NothingChanged: Error {}
