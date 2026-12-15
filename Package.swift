@@ -7,12 +7,12 @@ let package = Package(
     products: [
         .library(name: "BookMend", targets: ["BookMend"]),
         .executable(name: "bookmend", targets: ["BookMendCLI"]),
-        .library(name: "BookMendFixtures", targets: ["BookMendFixtures"]),
     ],
     dependencies: [],
     targets: [
         .target(name: "BookMend"),
         .executableTarget(name: "BookMendCLI", dependencies: ["BookMend"]),
+        // Test support only: a target the tests depend on, not a product.
         .target(name: "BookMendFixtures", dependencies: ["BookMend"]),
         .testTarget(name: "BookMendTests", dependencies: ["BookMend", "BookMendFixtures", "BookMendCLI"]),
     ]
