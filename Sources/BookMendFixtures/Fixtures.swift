@@ -57,8 +57,8 @@ extension Fixtures {
     /// tag, then `frames` frames of 128 kbit/s at 44.1 kHz, mono (header FF FB 90 C4, 417 bytes,
     /// 418 with the padding bit). All-zero side info and main data decode as silence.
     /// `mainDataBegin` gives chosen frames a `main_data_begin` (the first 9 bits of the side
-    /// info); `junkAfter` puts that many zero bytes after chosen frames.
-    public static func makeMP3(frames: Int, mainDataBegin: [Int: Int] = [:], junkAfter: [Int: Int] = [:]) -> Data {
+    /// info); `stereo` uses channel mode 00 (32-byte side info) instead of mono; `junkAfter` puts that many zero bytes after chosen frames.
+    public static func makeMP3(frames: Int, mainDataBegin: [Int: Int] = [:], junkAfter: [Int: Int] = [:], stereo: Bool = false) -> Data {
         var out = Data("ID3".utf8)
         out.append(contentsOf: [0x04, 0x00, 0x00])
         let body = mp3TagSize - 10
@@ -67,7 +67,7 @@ extension Fixtures {
         func total(_ n: Int) -> Int { 144 * 128_000 * n / 44_100 }
         for i in 0..<frames {
             let size = total(i + 1) - total(i)
-            var frame = Data([0xFF, 0xFB, size > 417 ? 0x92 : 0x90, 0xC4])
+            var frame = Data([0xFF, 0xFB, size > 417 ? 0x92 : 0x90, stereo ? 0x04 : 0xC4])
             frame.append(Data(count: size - 4))
             if let begin = mainDataBegin[i] {
                 frame[4] = UInt8((begin >> 1) & 0xFF)
