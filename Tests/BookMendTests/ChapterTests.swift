@@ -116,12 +116,35 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 }
 
 @Test func wrappedIsBroken() {
-    let wrapped = chapters([(0, "A"), (86_390, "B"), (10, "C"), (200, "D")])
-    let found = ChapterList.faults(quickTime: nil, nero: wrapped, soundDuration: 100_000)
+    // 23:50:00 then 00:05:00 in a 26 hour book: the second start is 24:05:00.
+    let wrapped = chapters([(0, "A"), (85_800, "B"), (300, "C"), (3600, "D")])
+    let found = ChapterList.faults(quickTime: nil, nero: wrapped, soundDuration: 26 * 3600)
     #expect(found == [Finding(fault: .chaptersBroken, detail: "Nero list: chapter 3 has wrapped past 24 hours", spans: [])])
+    #expect(ChapterList.cleaned(wrapped, soundDuration: 26 * 3600)
+        == chapters([(0, "A"), (85_800, "B"), (86_700, "C"), (90_000, "D")]))
+    // In a book under 24 hours a start that goes back is not a wrap.
     let backwards = chapters([(0, "A"), (5000, "B"), (10, "C")])
-    #expect(ChapterList.faults(quickTime: nil, nero: backwards, soundDuration: 100_000).map(\.detail)
+    #expect(ChapterList.faults(quickTime: nil, nero: backwards, soundDuration: 20 * 3600).map(\.detail)
         == ["Nero list: chapter 3 starts before chapter 2"])
+    #expect(ChapterList.cleaned(backwards, soundDuration: 20 * 3600) == backwards)
+    // Nor is one that would land past the end of the sound.
+    #expect(!ChapterList.wrapped(10, after: 5000, soundDuration: 86_405))
+    #expect(ChapterList.wrapped(10, after: 5000, soundDuration: 86_415))
+    #expect(!ChapterList.wrapped(10, after: 86_415, soundDuration: 100_000))
+}
+
+@Test func aBackwardStartInAShortBookIsRefused() throws {
+    let url = try book()
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.addNeroChapters(url, [(0, "A"), (20, "B"), (10, "C")])
+    #expect(try QuickCheck.findings(for: url).map(\.detail) == ["Nero list: chapter 3 starts before chapter 2"])
+    let before = try SafeUpdate.sha256(of: url)
+    let outcome = try Mender.mend(url, only: [.chapters])
+    #expect(outcome.mended.isEmpty)
+    #expect(outcome.refused.map(\.0) == [.chaptersBroken])
+    #expect(outcome.refused.first?.1 == "the chapters cannot be put in order")
+    #expect(try Mender.plannedChapters(for: url) == nil)
+    #expect(try SafeUpdate.sha256(of: url) == before)
 }
 
 @Test func cleanedDropsMergesAndUnwraps() {
@@ -220,6 +243,8 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
     #expect(try QuickCheck.findings(for: url).isEmpty)
     #expect(try soundIsUntouched(original, url))
     #expect(try topTypes(url) == (try topTypes(original)))
+    try Undo.revert(url, with: try #require(outcome.undo))
+    #expect(try SafeUpdate.sha256(of: url) == (try SafeUpdate.sha256(of: original)))
 }
 
 @Test func chaptersLengthAndIndexInOneMend() async throws {
@@ -259,4 +284,117 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
     #expect(outcome.mended == [.chaptersBroken])
     #expect(outcome.undo == nil)
     #expect(try SafeUpdate.sha256(of: url) == before)
+}
+
+// MARK: Only text tracks, edit lists, unreadable lists, long titles
+
+/// The bytes of every track but the audio and the chapter text track.
+private func otherTracks(_ url: URL) throws -> [Data] {
+    let f = try MappedFile(url)
+    let audio = try MP4Audio(url)
+    let text = try ChapterTrack.find(in: f, moov: audio.moov)?.trak.start
+    let audioTrak = try MP4Audio.audioTrack(of: audio.moov, in: f)?.trak.start
+    return try Boxes.children(of: audio.moov.body, in: f)
+        .filter { $0.type == "trak" && $0.start != text && $0.start != audioTrak }
+        .map { try f.bytes($0.start..<($0.start + $0.size)) }
+}
+
+@Test func aPictureTrackNamedFirstIsSkippedAndLeftAlone() async throws {
+    let url = try book()
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D")], pictureFirst: true)
+    #expect(matches(try lists(url).quickTime, chapters([(0, "A"), (10, "B"), (10, "C"), (20, "D")])))
+    let pictures = try otherTracks(url)
+    #expect(pictures.count == 1)
+    let outcome = try Mender.mend(url, only: [.chapters])
+    #expect(outcome.mended == [.chaptersBroken])
+    #expect(matches(try lists(url).quickTime, chapters([(0, "A"), (10, "C"), (20, "D")])))
+    #expect(try otherTracks(url) == pictures)
+}
+
+private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
+    let f = try MappedFile(url)
+    return try ChapterTrack.find(in: f, moov: try MP4Audio(url).moov)?.editList?.segments.map { ($0.duration, $0.mediaTime) }
+}
+
+@Test func aPlainEditListIsKeptAsLongAsTheTrack() async throws {
+    let url = try book()
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (40, "C")], editList: [(5, 0)])
+    let outcome = try Mender.mend(url, only: [.chapters])
+    #expect(outcome.mended == [.chaptersBroken])
+    #expect(matches(try lists(url).quickTime, chapters([(0, "A"), (10, "B")])))
+    let f = try MappedFile(url)
+    let mvhd = try #require(try Boxes.find(["moov", "mvhd"], in: f))
+    let movieScale = Double(try f.u32(at: mvhd.body.lowerBound + 12))
+    let segments = try #require(try elst(url))
+    #expect(segments.count == 1 && segments[0].1 == 0)
+    #expect(segments[0].0 == UInt64((try MP4Audio(url).soundDuration * movieScale).rounded()))
+    #expect(matches(try await avChapters(url), chapters([(0, "A"), (10, "B")]), within: 0.01))
+}
+
+@Test func anEditListThatShiftsTheTrackIsRefusedButNeroIsMended() throws {
+    let url = try book()
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C")], editList: [(30_000, 500)])
+    try Fixtures.addNeroChapters(url, [(0, "X"), (10, "Y"), (40, "Z")])
+    let qtBefore = try lists(url).quickTime
+    let outcome = try Mender.mend(url, only: [.chapters])
+    #expect(outcome.mended == [.chaptersBroken])
+    #expect(Set(outcome.refused.map(\.0)) == [.chaptersBroken, .chaptersDisagree])
+    #expect(outcome.refused.allSatisfy { $0.1 == "chapter track has an edit list" })
+    #expect(try lists(url).quickTime == qtBefore)
+    #expect(try lists(url).nero == chapters([(0, "A"), (10, "C")]))
+}
+
+@Test func aFirstChapterAfterTheStartStillMendsNero() throws {
+    let url = try book()
+    defer { try? FileManager.default.removeItem(at: url) }
+    // QuickTime has two broken chapters, Nero one, so Nero is chosen; it starts at 5 s.
+    try Fixtures.addQuickTimeChapters(url, [(0, "A"), (40, "B"), (50, "C")])
+    try Fixtures.addNeroChapters(url, [(5, "X"), (15, "Y"), (15, "Z")])
+    let qtBefore = try lists(url).quickTime
+    let outcome = try Mender.mend(url, only: [.chapters])
+    #expect(outcome.mended == [.chaptersBroken])
+    #expect(outcome.refused.map(\.0) == [.chaptersBroken, .chaptersDisagree])
+    #expect(outcome.refused.allSatisfy { $0.1 == "the first chapter does not start at the beginning" })
+    #expect(try lists(url).nero == chapters([(5, "X"), (15, "Z")]))
+    #expect(try lists(url).quickTime == qtBefore)
+}
+
+@Test func anUnreadableNeroListIsReportedAndTheIndexStillMoves() throws {
+    let url = try book()
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.addNeroChapters(url, [(0, "A"), (10, "B")])
+    // Claim 200 chapters in a list that holds two.
+    var d = try Data(contentsOf: url)
+    let at = try #require(d.range(of: Data("chpl".utf8))).lowerBound
+    d[at + 4 + 8] = 200
+    try d.write(to: url)
+    try Fixtures.moveIndexToEnd(url)
+    #expect(throws: MP4Error.self) { try lists(url) }
+    let found = try QuickCheck.findings(for: url)
+    #expect(found.map(\.fault) == [.indexAtEnd, .chaptersBroken])
+    #expect(found.last?.detail == "Nero list cannot be read")
+    let outcome = try Mender.mend(url)
+    #expect(outcome.mended == [.indexAtEnd])
+    #expect(outcome.refused.map(\.0) == [.chaptersBroken])
+    #expect(outcome.refused.first?.1 == "the Nero list cannot be read")
+    #expect(try topTypes(url).prefix(2).elementsEqual(["ftyp", "moov"]))
+}
+
+@Test func aLongTitleIsCutForTheNeroList() throws {
+    let url = try book()
+    defer { try? FileManager.default.removeItem(at: url) }
+    let long = String(repeating: "é", count: 150) // 300 bytes of UTF-8
+    try Fixtures.addQuickTimeChapters(url, [(0, long), (10, "B")])
+    try Fixtures.addNeroChapters(url, [(0, "A"), (12, "B")])
+    let outcome = try Mender.mend(url, only: [.chapters])
+    #expect(outcome.mended == [.chaptersDisagree])
+    let (qt, nero) = try lists(url)
+    #expect(qt?.first?.title == long)
+    #expect(nero?.first?.title == String(repeating: "é", count: 127))
+    #expect(nero.map { ChapterList.same($0, chapters([(0, String(repeating: "é", count: 127)), (10, "B")])) } == true)
+    #expect(try QuickCheck.findings(for: url).isEmpty)
+    #expect(try Mender.mend(url, only: [.chapters]).undo == nil)
 }

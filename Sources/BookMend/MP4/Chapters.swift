@@ -18,8 +18,9 @@ public enum ChapterList {
     /// Starts further apart than this disagree.
     static let tolerance = 1.0
     private static let day = 86_400.0
-    /// A later start this much before an earlier one has wrapped at 24 hours.
-    private static let wrap = (day - 60)...(day + 60)
+    /// The most bytes a title can have in each list.
+    static let neroTitleLimit = 255
+    static let quickTimeTitleLimit = 0xFFFF - 12
 
     static func quickTime(_ f: MappedFile, _ audio: MP4Audio) throws -> [Chapter]? {
         guard let track = try ChapterTrack.find(in: f, moov: audio.moov) else { return nil }
@@ -28,6 +29,12 @@ public enum ChapterList {
 
     static func nero(_ f: MappedFile, _ audio: MP4Audio) throws -> [Chapter]? {
         try NeroList.find(in: f, moov: audio.moov)?.chapters
+    }
+
+    /// A start lower than the one before it has wrapped at 24 hours when the sound is longer
+    /// than that and the start plus 24 hours falls after the one before and before the end.
+    static func wrapped(_ start: Double, after previous: Double, soundDuration: Double) -> Bool {
+        start < previous && soundDuration > day && start + day > previous && start + day < soundDuration
     }
 
     public static func faults(quickTime: [Chapter]?, nero: [Chapter]?, soundDuration: Double) -> [Finding] {
@@ -60,8 +67,9 @@ public enum ChapterList {
     public static func cleaned(_ list: [Chapter], soundDuration: Double) -> [Chapter] {
         var unwrapped: [Chapter] = []
         var offset = 0.0
-        for (i, c) in list.enumerated() {
-            if i > 0, wrap.contains(list[i - 1].start - c.start) { offset += day }
+        for c in list {
+            if let previous = unwrapped.last?.start,
+               wrapped(c.start + offset, after: previous, soundDuration: soundDuration) { offset += day }
             unwrapped.append(Chapter(start: c.start + offset, title: c.title))
         }
         let inside = unwrapped.filter { $0.start < soundDuration }
@@ -81,7 +89,7 @@ public enum ChapterList {
             if c.start > soundDuration {
                 out.append("chapter \(n) starts after the end")
             } else if i > 0, c.start < list[i - 1].start {
-                out.append(wrap.contains(list[i - 1].start - c.start)
+                out.append(wrapped(c.start, after: list[i - 1].start, soundDuration: soundDuration)
                     ? "chapter \(n) has wrapped past 24 hours" : "chapter \(n) starts before chapter \(i)")
             } else if next == c.start {
                 out.append("chapter \(n) has no length")
@@ -101,14 +109,81 @@ public enum ChapterList {
         return nil
     }
 
+    /// The list with every title cut to at most `limit` bytes of UTF-8, at a character boundary.
+    static func cut(_ list: [Chapter], to limit: Int) -> [Chapter] {
+        list.map { Chapter(start: $0.start, title: String(decoding: truncated($0.title, to: limit), as: UTF8.self)) }
+    }
+
+    /// The UTF-8 of `s`, cut at a character boundary to at most `n` bytes.
+    static func truncated(_ s: String, to n: Int) -> Data {
+        var out = Data()
+        for ch in s {
+            let bytes = Array(String(ch).utf8)
+            if out.count + bytes.count > n { break }
+            out.append(contentsOf: bytes)
+        }
+        return out
+    }
+
     /// The same titles, and starts within `within` seconds.
     static func same(_ a: [Chapter], _ b: [Chapter], within: Double = 0.001) -> Bool {
         a.count == b.count && zip(a, b).allSatisfy { $0.title == $1.title && abs($0.start - $1.start) <= within }
     }
 }
 
-/// The QuickTime chapter track: the track the audio track's `tref/chap` names.
+/// Both chapter lists of a file as found. A list that cannot be read is marked, not thrown, so
+/// the other checks and mends still run.
+struct FoundLists {
+    var track: ChapterTrack?
+    var quickTime: [Chapter]?
+    var quickTimeUnreadable = false
+    var nero: NeroList?
+    var neroUnreadable = false
+
+    var hasQuickTime: Bool { quickTime != nil || quickTimeUnreadable }
+    var hasNero: Bool { nero != nil || neroUnreadable }
+
+    static func read(_ f: MappedFile, moov: Box) throws -> FoundLists {
+        var out = FoundLists()
+        do {
+            out.track = try ChapterTrack.find(in: f, moov: moov)
+            out.quickTime = try out.track?.chapters(in: f)
+        } catch MP4Error.malformed(_) {
+            out.track = nil
+            out.quickTimeUnreadable = true
+        }
+        do {
+            out.nero = try NeroList.find(in: f, moov: moov)
+        } catch MP4Error.malformed(_) {
+            out.neroUnreadable = true
+        }
+        return out
+    }
+
+    func faults(soundDuration: Double) -> [Finding] {
+        var out = ChapterList.faults(quickTime: quickTime, nero: nero?.chapters, soundDuration: soundDuration)
+        if quickTimeUnreadable {
+            out.append(Finding(fault: .chaptersBroken, detail: "QuickTime list cannot be read", spans: []))
+        }
+        if neroUnreadable {
+            out.append(Finding(fault: .chaptersBroken, detail: "Nero list cannot be read", spans: []))
+        }
+        return out
+    }
+}
+
+/// The QuickTime chapter track: the first text track the audio track's `tref/chap` names.
 struct ChapterTrack {
+    /// An edit list of the track: the box, whether its entries are 64-bit, and each segment's
+    /// duration (movie timescale) and media time.
+    struct EditList {
+        let box: Box
+        let wide: Bool
+        let segments: [(duration: UInt64, mediaTime: Int64)]
+        /// One segment from media time 0: it can be kept right by setting its duration.
+        var isPlain: Bool { segments.count == 1 && segments[0].mediaTime == 0 }
+    }
+
     struct Sample { let offset: Int; let size: Int; let description: Int }
 
     /// Its place among the `moov`'s tracks.
@@ -121,6 +196,7 @@ struct ChapterTrack {
     let samples: [Sample]
     /// Start of each sample in `timescale` ticks.
     let starts: [Int]
+    let editList: EditList?
 
     /// `fileSize` bounds the sample offsets: the size of `f` unless `f` holds only a `moov`.
     static func find(in f: MappedFile, moov: Box, fileSize: Int? = nil) throws -> ChapterTrack? {
@@ -135,10 +211,46 @@ struct ChapterTrack {
                 guard let tkhd = try Boxes.child("tkhd", of: trak, in: f), tkhd.body.count >= 24 else { continue }
                 let wide = try f.u8(at: tkhd.body.lowerBound) == 1
                 guard try f.u32(at: tkhd.body.lowerBound + (wide ? 20 : 12)) == id else { continue }
+                guard try isText(trak, in: f) else { break } // a picture track, say: try the next id
                 return try read(trak, position: position, tkhd: tkhd, in: f, fileSize: fileSize ?? f.count)
             }
         }
         return nil
+    }
+
+    /// Handler "text" or "sbtl", or a first sample entry "text" or "tx3g".
+    private static func isText(_ trak: Box, in f: MappedFile) throws -> Bool {
+        guard let mdia = try Boxes.child("mdia", of: trak, in: f) else { return false }
+        if let hdlr = try Boxes.child("hdlr", of: mdia, in: f), hdlr.body.count >= 12 {
+            let handler = try f.u32(at: hdlr.body.lowerBound + 8)
+            if handler == 0x7465_7874 || handler == 0x7362_746C { return true } // "text", "sbtl"
+        }
+        guard let minf = try Boxes.child("minf", of: mdia, in: f),
+              let stbl = try Boxes.child("stbl", of: minf, in: f),
+              let stsd = try Boxes.child("stsd", of: stbl, in: f), stsd.body.count >= 8,
+              let entry = try Boxes.children(of: (stsd.body.lowerBound + 8)..<stsd.body.upperBound, in: f).first
+        else { return false }
+        return entry.type == "text" || entry.type == "tx3g"
+    }
+
+    private static func editList(of trak: Box, in f: MappedFile) throws -> EditList? {
+        guard let edts = try Boxes.child("edts", of: trak, in: f),
+              let elst = try Boxes.child("elst", of: edts, in: f) else { return nil }
+        guard elst.body.count >= 8 else { throw MP4Error.malformed("chapter track elst") }
+        let wide = try f.u8(at: elst.body.lowerBound) == 1
+        let size = wide ? 20 : 12
+        let n = Int(try f.u32(at: elst.body.lowerBound + 4))
+        guard n <= (elst.body.count - 8) / size else { throw MP4Error.malformed("chapter track elst") }
+        var segments: [(duration: UInt64, mediaTime: Int64)] = []
+        for i in 0..<n {
+            let p = elst.body.lowerBound + 8 + size * i
+            if wide {
+                segments.append((try f.u64(at: p), Int64(bitPattern: try f.u64(at: p + 8))))
+            } else {
+                segments.append((UInt64(try f.u32(at: p)), Int64(Int32(bitPattern: try f.u32(at: p + 4)))))
+            }
+        }
+        return EditList(box: elst, wide: wide, segments: segments)
     }
 
     private static func read(_ trak: Box, position: Int, tkhd: Box, in f: MappedFile, fileSize: Int) throws -> ChapterTrack {
@@ -208,7 +320,7 @@ struct ChapterTrack {
             while run + 1 < runs.count, runs[run + 1].first <= c + 1 { run += 1 }
             guard !runs.isEmpty, runs[run].first <= c + 1 else { throw MP4Error.malformed(path + " stsc") }
             var at = chunkStart
-            for _ in 0..<runs[run].perChunk where samples.count < sizes.count {
+            for _ in 0..<min(runs[run].perChunk, sizes.count - samples.count) {
                 let size = sizes[samples.count]
                 guard size <= fileSize, at <= fileSize - size else { throw MP4Error.malformed(path + " stco") }
                 samples.append(Sample(offset: at, size: size, description: runs[run].description))
@@ -217,7 +329,8 @@ struct ChapterTrack {
         }
         guard samples.count == sizes.count else { throw MP4Error.malformed(path + " stsc") }
         return ChapterTrack(position: position, trak: trak, tkhd: tkhd, mdhd: mdhd, stbl: stbl,
-                            timescale: timescale, samples: samples, starts: starts)
+                            timescale: timescale, samples: samples, starts: starts,
+                            editList: try editList(of: trak, in: f))
     }
 
     func titles(in f: MappedFile) throws -> [String] {
@@ -299,21 +412,10 @@ struct NeroList {
         var body = h
         for c in chapters {
             body.append(contentsOf: MoovEdit.be(UInt64(max(0, (c.start * 10_000_000).rounded()))))
-            let title = truncated(c.title, to: 255)
+            let title = ChapterList.truncated(c.title, to: ChapterList.neroTitleLimit)
             body.append(UInt8(title.count))
             body.append(title)
         }
         return MoovEdit.box("chpl", body)
-    }
-
-    /// The UTF-8 of `s`, cut at a character boundary to at most `n` bytes.
-    private static func truncated(_ s: String, to n: Int) -> Data {
-        var out = Data()
-        for ch in s {
-            let bytes = Array(String(ch).utf8)
-            if out.count + bytes.count > n { break }
-            out.append(contentsOf: bytes)
-        }
-        return out
     }
 }

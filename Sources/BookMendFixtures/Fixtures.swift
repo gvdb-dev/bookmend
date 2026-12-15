@@ -126,7 +126,7 @@ extension Fixtures {
         try data.write(to: url)
     }
 
-    private static func be32(_ d: Data, _ at: Int) -> Int {
+    static func be32(_ d: Data, _ at: Int) -> Int {
         Int(d[at]) << 24 | Int(d[at + 1]) << 16 | Int(d[at + 2]) << 8 | Int(d[at + 3])
     }
 
@@ -202,9 +202,9 @@ extension Fixtures {
 // MARK: Index and length
 
 extension Fixtures {
-    private struct Piece { let type: String; let start: Int; let size: Int }
+    struct Piece { let type: String; let start: Int; let size: Int }
 
-    private static func pieces(_ d: Data, in r: Range<Int>) throws -> [Piece] {
+    static func pieces(_ d: Data, in r: Range<Int>) throws -> [Piece] {
         var out: [Piece] = []
         var pos = r.lowerBound
         while r.upperBound - pos >= 8 {
@@ -217,11 +217,11 @@ extension Fixtures {
         return out
     }
 
-    private static func child(_ type: String, of p: Piece, in d: Data) throws -> Piece? {
+    static func child(_ type: String, of p: Piece, in d: Data) throws -> Piece? {
         try pieces(d, in: (p.start + 8)..<(p.start + p.size)).first { $0.type == type }
     }
 
-    private static func put(_ d: inout Data, _ v: UInt64, at: Int, bytes: Int) {
+    static func put(_ d: inout Data, _ v: UInt64, at: Int, bytes: Int) {
         for i in 0..<bytes { d[d.startIndex + at + i] = UInt8((v >> UInt64(8 * (bytes - 1 - i))) & 0xff) }
     }
 

@@ -44,8 +44,7 @@ public enum QuickCheck {
             out.append(Finding(fault: .wrongLength,
                                detail: "says \(Finding.clock(wrong)), sound is \(Finding.clock(sound))", spans: []))
         }
-        out += ChapterList.faults(quickTime: try ChapterList.quickTime(f, mp4), nero: try ChapterList.nero(f, mp4),
-                                  soundDuration: sound)
+        out += try FoundLists.read(f, moov: mp4.moov).faults(soundDuration: sound)
         return out
     }
 }

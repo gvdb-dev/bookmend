@@ -8,13 +8,19 @@ enum ChapterMend {
     private static let encd = Data([0, 0, 0, 12] + Array("encd".utf8) + [0, 0, 1, 0])
 
     struct Plan {
+        /// The chosen list, cleaned.
         let target: [Chapter]
+        /// The faults mended: those of the lists that end up holding the target.
         let faults: [Fault]
         let hadQuickTime: Bool
         let hadNero: Bool
-        /// How the QuickTime track is rewritten, or nil when it is already right (or absent).
+        /// The lists that must read back as the target (with titles cut to fit that list),
+        /// or nil for a list that is absent or left as it is because it was refused.
+        let quickTimeTarget: [Chapter]?
+        let neroTarget: [Chapter]?
+        /// How the QuickTime track is rewritten, or nil when it is already right, absent or refused.
         let quickTime: QuickTimeWrite?
-        /// The Nero `chpl` box to write, or nil when it is already right (or absent).
+        /// The Nero `chpl` box to write, or nil when it is already right, absent or refused.
         let nero: Data?
         let original: MP4Audio
 
@@ -28,7 +34,8 @@ enum ChapterMend {
         let keep: [ChapterTrack.Sample]?
     }
 
-    /// Looks at the file and decides what to write, or refuses. Changes nothing.
+    /// Looks at the file and decides what to write, or refuses. Changes nothing. A list that
+    /// cannot be read or written is refused on its own; the other list is still mended.
     static func prepare(_ url: URL, into outcome: inout MendOutcome) throws -> Plan? {
         switch url.pathExtension.lowercased() {
         case "m4b", "m4a": break
@@ -42,48 +49,88 @@ enum ChapterMend {
             }
             return nil
         }
-        var faults: [Fault] = []
-        for fault in [Fault.chaptersDisagree, .chaptersBroken] where found.contains(where: { $0.fault == fault }) {
-            faults.append(fault)
-        }
-        guard !faults.isEmpty else { return nil }
+        guard found.contains(where: { $0.fault == .chaptersDisagree || $0.fault == .chaptersBroken }) else { return nil }
 
         let audio = try MP4Audio(url)
         let f = try MappedFile(url)
-        let track = try ChapterTrack.find(in: f, moov: audio.moov)
-        let qt = try track?.chapters(in: f)
-        let neroList = try NeroList.find(in: f, moov: audio.moov)
+        let lists = try FoundLists.read(f, moov: audio.moov)
         let sound = audio.soundDuration
+        let qt = lists.quickTime, neroChapters = lists.nero?.chapters
         let target = ChapterList.cleaned(
-            ChapterList.chosen(quickTime: qt, nero: neroList?.chapters, soundDuration: sound), soundDuration: sound)
+            ChapterList.chosen(quickTime: qt, nero: neroChapters, soundDuration: sound), soundDuration: sound)
+        let disagree = qt.flatMap { q in neroChapters.flatMap { ChapterList.disagreement(q, $0) } } != nil
 
-        func refuse(_ why: String) -> Plan? {
-            for fault in faults { outcome.refused.append((fault, why)) }
+        var refusals: [(Fault, String)] = []
+        /// The faults a refused list leaves in the file.
+        func refuse(_ list: [Chapter]?, unreadable: Bool = false, _ why: String) {
+            if unreadable || list.map({ !ChapterList.problems($0, soundDuration: sound).isEmpty }) == true {
+                refusals.append((.chaptersBroken, why))
+            }
+            if disagree { refusals.append((.chaptersDisagree, why)) }
+        }
+        func refuseAll(_ why: String) -> Plan? {
+            for fault in [Fault.chaptersDisagree, .chaptersBroken] where found.contains(where: { $0.fault == fault }) {
+                outcome.refused.append((fault, why))
+            }
             return nil
         }
-        if target.isEmpty { return refuse("no chapter would be left") }
-        if !ChapterList.problems(target, soundDuration: sound).isEmpty { return refuse("the chapters cannot be put in order") }
+        if lists.quickTimeUnreadable { refuse(nil, unreadable: true, "the QuickTime list cannot be read") }
+        if lists.neroUnreadable { refuse(nil, unreadable: true, "the Nero list cannot be read") }
+        if qt == nil && neroChapters == nil {
+            outcome.refused += refusals
+            return nil
+        }
+        if target.isEmpty { return refuseAll("no chapter would be left") }
+        if !ChapterList.problems(target, soundDuration: sound).isEmpty { return refuseAll("the chapters cannot be put in order") }
 
         var quickTime: QuickTimeWrite?
-        if let track, let qt, !ChapterList.same(qt, target) {
-            if target[0].start != 0 { return refuse("the first chapter does not start at the beginning") }
-            let ticks = target.map { Int(($0.start * Double(track.timescale)).rounded()) }
-            let end = Int((sound * Double(track.timescale)).rounded())
-            if zip(ticks, ticks.dropFirst() + [end]).contains(where: { $0 >= $1 }) {
-                return refuse("the chapters are too close together for the chapter track")
+        var quickTimeTarget: [Chapter]?
+        if let track = lists.track, let qt {
+            let wanted = ChapterList.cut(target, to: ChapterList.quickTimeTitleLimit)
+            if ChapterList.same(qt, wanted) {
+                quickTimeTarget = wanted
+            } else if let why = unwritable(track, wanted, sound: sound) {
+                refuse(qt, why)
+            } else {
+                quickTime = QuickTimeWrite(position: track.position, keep: kept(wanted, from: track, titles: qt.map(\.title)))
+                quickTimeTarget = wanted
             }
-            quickTime = QuickTimeWrite(position: track.position, keep: kept(target, from: track, titles: qt.map(\.title)))
         }
         var nero: Data?
-        if let neroList, !ChapterList.same(neroList.chapters, target) {
-            guard let box = NeroList.box(target, header: neroList.header) else {
-                return refuse("there are too many chapters for the Nero list")
+        var neroTarget: [Chapter]?
+        if let list = lists.nero {
+            let wanted = ChapterList.cut(target, to: ChapterList.neroTitleLimit)
+            if ChapterList.same(list.chapters, wanted) {
+                neroTarget = wanted
+            } else if let box = NeroList.box(wanted, header: list.header) {
+                nero = box
+                neroTarget = wanted
+            } else {
+                refuse(list.chapters, "there are too many chapters for the Nero list")
             }
-            nero = box
         }
-        guard quickTime != nil || nero != nil else { return nil }
-        return Plan(target: target, faults: faults, hadQuickTime: track != nil, hadNero: neroList != nil,
+        // What the mend puts right: the faults of the lists that will hold the target.
+        let faults = Array(Set(ChapterList.faults(quickTime: quickTimeTarget == nil ? nil : qt,
+                                                  nero: neroTarget == nil ? nil : neroChapters,
+                                                  soundDuration: sound).map(\.fault)))
+            .sorted { $0.rawValue < $1.rawValue }
+        outcome.refused += refusals
+        guard quickTime != nil || nero != nil, !faults.isEmpty else { return nil }
+        return Plan(target: target, faults: faults, hadQuickTime: lists.hasQuickTime, hadNero: lists.hasNero,
+                    quickTimeTarget: quickTimeTarget, neroTarget: neroTarget,
                     quickTime: quickTime, nero: nero, original: audio)
+    }
+
+    /// Why the chapter track cannot be written with `target`, or nil when it can.
+    private static func unwritable(_ track: ChapterTrack, _ target: [Chapter], sound: Double) -> String? {
+        if let edits = track.editList, !edits.isPlain { return "chapter track has an edit list" }
+        if target[0].start != 0 { return "the first chapter does not start at the beginning" }
+        let ticks = target.map { Int(($0.start * Double(track.timescale)).rounded()) }
+        let end = Int((sound * Double(track.timescale)).rounded())
+        if zip(ticks, ticks.dropFirst() + [end]).contains(where: { $0 >= $1 }) {
+            return "the chapters are too close together for the chapter track"
+        }
+        return nil
     }
 
     /// The track's samples that hold the target's titles in order, when the target only drops
@@ -135,7 +182,8 @@ enum ChapterMend {
               let mvhd = try Boxes.child("mvhd", of: moov, in: f) else { throw MP4Error.malformed("chapter track") }
         let sound = plan.original.soundDuration
         let ts = Double(track.timescale)
-        let ticks = plan.target.map { Int(($0.start * ts).rounded()) }
+        guard let target = plan.quickTimeTarget else { throw MP4Error.malformed("chapter target") }
+        let ticks = target.map { Int(($0.start * ts).rounded()) }
         let end = Int((sound * ts).rounded())
         let deltas = zip(ticks, ticks.dropFirst() + [end]).map { $1 - $0 }
         guard deltas.allSatisfy({ $0 > 0 && $0 <= Int(UInt32.max) }) else { throw MP4Error.malformed("chapter times") }
@@ -151,9 +199,8 @@ enum ChapterMend {
             descriptions = keep.map(\.description)
         } else {
             var body = Data()
-            for c in plan.target {
-                var text = Data(c.title.utf8)
-                if text.count > 0xFFFF - encd.count { text = Data(text.prefix(0xFFFF - encd.count)) }
+            for c in target {
+                let text = ChapterList.truncated(c.title, to: ChapterList.quickTimeTitleLimit)
                 var sample = Data(MoovEdit.be(UInt16(text.count)))
                 sample.append(text)
                 sample.append(encd)
@@ -161,7 +208,7 @@ enum ChapterMend {
                 sizes.append(sample.count)
                 body.append(sample)
             }
-            descriptions = Array(repeating: 1, count: plan.target.count)
+            descriptions = Array(repeating: 1, count: target.count)
             appended = body
         }
 
@@ -230,6 +277,15 @@ enum ChapterMend {
             let bytes = wideBox ? Data(MoovEdit.be(UInt64(d.value))) : Data(MoovEdit.be(UInt32(d.value)))
             changes.append(MoovEdit.Change(range: at..<(at + width), bytes: bytes, parents: []))
         }
+        // A plain edit list (one segment from media time 0) lasts as long as the track.
+        if let edits = track.editList {
+            guard edits.isPlain else { throw MP4Error.malformed("chapter track has an edit list") }
+            let at = edits.box.body.lowerBound + 8
+            let value = durations[0].value
+            guard edits.wide || value <= Int(UInt32.max) else { throw MP4Error.malformed("duration overflow") }
+            let bytes = edits.wide ? Data(MoovEdit.be(UInt64(value))) : Data(MoovEdit.be(UInt32(value)))
+            changes.append(MoovEdit.Change(range: at..<(at + bytes.count), bytes: bytes, parents: []))
+        }
         return (changes, appended)
     }
 
@@ -245,22 +301,24 @@ enum ChapterMend {
 
     // MARK: Verifying
 
-    /// Each list the copy has reads back as the target, no list was added or lost, and the
-    /// quick check finds no chapter fault.
+    /// No list was added or lost, each list that holds the target reads back as it (starts
+    /// within 1 ms), and those lists show no chapter fault. A refused list is left as it was.
     static func check(_ copy: URL, plan: Plan) throws {
         let audio = try MP4Audio(copy)
-        let f = try MappedFile(copy)
-        let qt = try ChapterList.quickTime(f, audio)
-        let nero = try ChapterList.nero(f, audio)
-        guard (qt != nil) == plan.hadQuickTime, (nero != nil) == plan.hadNero else {
+        let lists = try FoundLists.read(try MappedFile(copy), moov: audio.moov)
+        guard lists.hasQuickTime == plan.hadQuickTime, lists.hasNero == plan.hadNero else {
             throw SilenceMend.VerifyError("a chapter list was added or lost")
         }
-        for list in [qt, nero].compactMap({ $0 }) where !ChapterList.same(list, plan.target) {
-            throw SilenceMend.VerifyError("the chapters do not read back as written")
+        let held: [([Chapter]?, [Chapter]?)] = [(lists.quickTime, plan.quickTimeTarget), (lists.nero?.chapters, plan.neroTarget)]
+        for (list, target) in held {
+            guard let target else { continue }
+            guard let list, ChapterList.same(list, target) else {
+                throw SilenceMend.VerifyError("the chapters do not read back as written")
+            }
         }
-        let faults = try QuickCheck.findings(for: copy).map(\.fault)
-        if faults.contains(.chaptersBroken) || faults.contains(.chaptersDisagree) {
-            throw SilenceMend.VerifyError("the chapters are still faulty")
-        }
+        let faults = ChapterList.faults(quickTime: plan.quickTimeTarget == nil ? nil : lists.quickTime,
+                                        nero: plan.neroTarget == nil ? nil : lists.nero?.chapters,
+                                        soundDuration: audio.soundDuration)
+        if !faults.isEmpty { throw SilenceMend.VerifyError("the chapters are still faulty") }
     }
 }
