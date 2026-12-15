@@ -1,4 +1,5 @@
 import AVFoundation
+import BookMend
 import Foundation
 
 public enum Fixtures {
@@ -28,6 +29,22 @@ public enum Fixtures {
             }
             try file.write(from: buffer)
             written += n
+        }
+    }
+}
+
+extension Fixtures {
+    /// Overwrites each packet in the range with 0xFF bytes, in place.
+    public static func corrupt(_ url: URL, packets: Range<Int>) throws {
+        let table = try MP4Audio(url).packets
+        guard packets.lowerBound >= 0, packets.upperBound <= table.offsets.count else {
+            throw MP4Error.malformed("packets \(packets)")
+        }
+        let handle = try FileHandle(forUpdating: url)
+        defer { try? handle.close() }
+        for i in packets {
+            try handle.seek(toOffset: UInt64(table.offsets[i]))
+            try handle.write(contentsOf: Data(repeating: 0xFF, count: table.sizes[i]))
         }
     }
 }
