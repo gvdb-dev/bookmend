@@ -222,8 +222,11 @@ final class Runner {
 
     // MARK: mend, parts of a book
 
+    static let reencodeNeedsFlag = "re-encoding loses quality; run with --allow-reencode"
+
     func mendBook(_ book: Item) {
-        guard options.mends.contains(.parts) else { return }
+        let reencode = options.mends.contains(.reencode)
+        guard options.mends.contains(.parts) || reencode else { return }
         let name = book.display
         let findings: [Finding]
         do { findings = try Parts.findings(in: book.url) } catch { return problem(name, reason(error)) }
@@ -231,6 +234,41 @@ final class Runner {
         defer { reports.append(result); if !result.refused.isEmpty { raise(1) } }
         guard !findings.isEmpty else { return }
 
+        // The parts in another format than the rest: re-encoded only with --allow-reencode.
+        // Renaming comes first, so a kept original is named after its part's final name.
+        let mixed = findings.first { $0.fault == .mixedFormats }
+        if options.mends.contains(.parts) {
+            mendPartsOrder(findings.filter { $0.fault != .mixedFormats }, name: name, book: book, into: &result)
+        }
+        guard let mixed else { return }
+        say(line(name, mixed))
+        guard reencode else {
+            result.refused.append(Refusal(fault: .mixedFormats, reason: Self.reencodeNeedsFlag))
+            say("\(name): not mended: \(label(.mixedFormats)): \(Self.reencodeNeedsFlag)")
+            return
+        }
+        do {
+            let outcome = try Mender.reencodeParts(in: book.url, dryRun: options.dryRun)
+            for part in outcome.reencoded {
+                say("\(name): \(options.dryRun ? "would re-encode" : "re-encoded") \(part.name) to the format of the rest of the book")
+                if let kept = part.kept { say("\(name): the original of \(part.name) is kept at \(kept.path)") }
+            }
+            for (part, why) in outcome.refused {
+                result.refused.append(Refusal(fault: .mixedFormats, reason: "\(part): \(why)"))
+                say("\(name): not mended: \(label(.mixedFormats)): \(part): \(why)")
+            }
+            if outcome.refused.isEmpty && !outcome.reencoded.isEmpty { result.mended.append(.mixedFormats) }
+            if options.dryRun && !outcome.reencoded.isEmpty { raise(1) }
+        } catch {
+            let why = reason(error)
+            result.refused.append(Refusal(fault: .mixedFormats, reason: why))
+            say("\(name): not mended: \(why)")
+        }
+    }
+
+    /// Order and repeated parts, mended by renaming with `--order`; a missing part is reported.
+    private func mendPartsOrder(_ findings: [Finding], name: String, book: Item, into result: inout FileReport) {
+        guard !findings.isEmpty else { return }
         guard let order = options.order else {
             let why = "add --order tracks or --order names to mend"
             for f in findings {
@@ -255,7 +293,7 @@ final class Runner {
             let verb = options.dryRun ? "would rename" : "renamed"
             for r in outcome.renames { say("\(name): \(verb) \(r.from) to \(r.to)") }
             for t in outcome.trashed { say("\(name): \(options.dryRun ? "would move" : "moved") \(t) to the Trash") }
-            result.mended = mendable.map(\.fault)
+            result.mended += mendable.map(\.fault)
             if options.dryRun { raise(1) }
         } catch {
             let why = reason(error)

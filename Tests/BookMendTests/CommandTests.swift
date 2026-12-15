@@ -379,3 +379,46 @@ private func undoURL(_ url: URL) -> URL {
     let r = run(["check", url.path, dir.path, dir.path + "/../" + dir.lastPathComponent + "/odd.m4a"])
     #expect(r.lines.count == 1)
 }
+
+// MARK: Mixed formats across the parts of a book
+
+/// Runs the command on a thread of its own: a re-encode blocks, so it is kept off the cooperative pool.
+private func runOffPool(_ args: [String]) async -> (code: Int32, out: String, err: String, lines: [String]) {
+    final class Box: @unchecked Sendable { var value: (Int32, String, String, [String])? }
+    let box = Box()
+    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        Thread { box.value = run(args); done.resume() }.start()
+    }
+    let v = box.value!
+    return (v.0, v.1, v.2, v.3)
+}
+
+@Test func aBookWithAnOddPartIsReencodedOnlyWithTheFlag() async throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let odd = dir.appendingPathComponent("02.m4a")
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("01.m4a"), seconds: 6)
+    try Fixtures.makeAAC(at: odd, seconds: 3, sampleRate: 22050, channels: 1)
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("03.m4a"), seconds: 7)
+    let oddBytes = try Data(contentsOf: odd)
+
+    let refused = await runOffPool(["mend", dir.path])
+    #expect(refused.code == 1)
+    #expect(refused.out.contains("not mended: mixed formats: re-encoding loses quality; run with --allow-reencode"))
+    #expect(try Data(contentsOf: odd) == oddBytes)
+
+    let dry = await runOffPool(["mend", dir.path, "--allow-reencode", "--dry-run"])
+    #expect(dry.code == 1)
+    #expect(dry.out.contains("would re-encode 02.m4a to the format of the rest of the book"))
+    #expect(try Data(contentsOf: odd) == oddBytes)
+
+    let done = await runOffPool(["mend", dir.path, "--allow-reencode", "--json"])
+    #expect(done.code == 0)
+    let reports = try JSONDecoder().decode([FileReport].self, from: Data(done.out.utf8))
+    let book = try #require(reports.first { $0.file == dir.path })
+    #expect(book.mended == [.mixedFormats] && book.refused.isEmpty)
+    let kept = dir.appendingPathComponent("02.before-bookmend.m4a")
+    #expect(try Data(contentsOf: kept) == oddBytes)
+    #expect(try MP4Audio(odd).config?.sampleRate == 44100)
+    #expect(run(["check", dir.path]).code == 0)
+}

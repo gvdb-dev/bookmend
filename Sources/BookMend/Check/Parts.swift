@@ -173,14 +173,19 @@ public enum Parts {
         return out + unreadable
     }
 
-    private static func mixedFormats(_ parts: [Part]) -> Finding? {
+    /// The book's format when its parts are not all one: the one most of its sound is in, a tie
+    /// going to the first part's. Nil when every part has the same format.
+    static func mainFormat(_ parts: [Part]) -> Part.Format? {
         var seconds: [Part.Format: Double] = [:]
         for p in parts { seconds[p.format, default: 0] += p.duration }
         guard seconds.count > 1 else { return nil }
-        // The book's format is the one most of its sound is in; a tie goes to the first part's.
-        let book = seconds.max { a, b in
+        return seconds.max { a, b in
             a.value != b.value ? a.value < b.value : parts.firstIndex { $0.format == a.key }! > parts.firstIndex { $0.format == b.key }!
         }!.key
+    }
+
+    private static func mixedFormats(_ parts: [Part]) -> Finding? {
+        guard let book = mainFormat(parts) else { return nil }
         let odd = parts.filter { $0.format != book }
         let list = odd.map { "\($0.name) (\($0.format.text))" }.joined(separator: ", ")
         return Finding(fault: .mixedFormats, detail: "Most of the book is \(book.text); \(list) differ.", spans: [])

@@ -388,3 +388,54 @@ private func isClean(_ url: URL) throws -> Bool {
     #expect(try Data(contentsOf: url) == original)
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["book.m4b"])
 }
+
+// MARK: The parts of a book that differ
+
+/// A book in three parts: two at 44.1 kHz stereo and, between them, one at 22.05 kHz mono.
+private func bookWithAnOddPart(in dir: URL) throws -> (main: [URL], odd: URL) {
+    let a = dir.appendingPathComponent("01.m4a"), b = dir.appendingPathComponent("02.m4a"), c = dir.appendingPathComponent("03.m4a")
+    try Fixtures.makeAAC(at: a, seconds: 6)
+    try Fixtures.makeAAC(at: b, seconds: 3, sampleRate: 22050, channels: 1)
+    try Fixtures.makeAAC(at: c, seconds: 7)
+    return ([a, c], b)
+}
+
+@Test func onlyThePartsThatDifferAreReencodedToTheBooksFormat() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (main, odd) = try bookWithAnOddPart(in: dir)
+    let mainBytes = try main.map { try Data(contentsOf: $0) }
+    let oddBytes = try Data(contentsOf: odd)
+    let found = try Parts.findings(in: dir)
+    #expect(found.map(\.fault) == [.mixedFormats], "\(found)")
+
+    let dry = try await offPool { try Mender.reencodeParts(in: dir, dryRun: true) }
+    #expect(dry.reencoded.map(\.name) == ["02.m4a"] && dry.reencoded.allSatisfy { $0.kept == nil })
+    #expect(try Data(contentsOf: odd) == oddBytes)
+
+    let outcome = try await offPool { try Mender.reencodeParts(in: dir) }
+    #expect(outcome.refused.isEmpty)
+    #expect(outcome.reencoded.map(\.name) == ["02.m4a"])
+    let kept = try #require(outcome.reencoded.first?.kept)
+    #expect(kept.resolvingSymlinksInPath() == dir.appendingPathComponent("02.before-bookmend.m4a").resolvingSymlinksInPath())
+    #expect(try Data(contentsOf: kept) == oddBytes)
+    let config = try #require(try MP4Audio(odd).config)
+    #expect(config.sampleRate == 44100 && config.channels == 2)
+    #expect(try main.map { try Data(contentsOf: $0) } == mainBytes)
+    #expect(try Parts.findings(in: dir).isEmpty)
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func anMP3PartOfAMixedBookIsRefusedWithAReason() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("01.m4a"), seconds: 8)
+    let mp3 = dir.appendingPathComponent("02.mp3")
+    try Fixtures.makeMP3(frames: 100).write(to: mp3)
+    let before = try Data(contentsOf: mp3)
+    let outcome = try await offPool { try Mender.reencodeParts(in: dir) }
+    #expect(outcome.reencoded.isEmpty)
+    #expect(outcome.refused.map(\.name) == ["02.mp3"])
+    #expect(outcome.refused.first?.reason == "MP3 books are not re-encoded")
+    #expect(try Data(contentsOf: mp3) == before)
+}
