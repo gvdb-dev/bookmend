@@ -8,7 +8,7 @@ public enum AACSilence {
     /// A silent frame of exactly `size` bytes, or nil when `size` is below the smallest
     /// frame or `channels` is not 1 or 2.
     public static func frame(channels: Int, size: Int) -> Data? {
-        guard channels == 1 || channels == 2, size > 0 else { return nil }
+        guard channels == 1 || channels == 2, size > 0, size <= 1_000_000 else { return nil }
         // Fewest fills: full FILs while the frame stays at or under `size`.
         var fills: [Int] = []
         while byteSize(channels, fills + [maxFill]) <= size { fills.append(maxFill) }
@@ -73,6 +73,7 @@ public enum AACSilence {
                 w.write(count - 14, bits: 8)
             }
             if count > 0 {
+                // Decoders skip the counted payload; this layout is the one proven on a real file.
                 w.write(0, bits: 4) // EXT_FILL
                 w.write(0, bits: 4) // fill_nibble
                 w.writeBytes(0xA5, count: count - 1)
