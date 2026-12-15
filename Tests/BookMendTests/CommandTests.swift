@@ -422,3 +422,30 @@ private func runOffPool(_ args: [String]) async -> (code: Int32, out: String, er
     #expect(try MP4Audio(odd).config?.sampleRate == 44100)
     #expect(run(["check", dir.path]).code == 0)
 }
+
+@Test func aCleanMP3IsNotRefusedTheIndexAndLengthMends() throws {
+    let folder = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let mp3 = folder.appendingPathComponent("clean.mp3")
+    try Fixtures.makeMP3(frames: 50).write(to: mp3)
+    let before = try Data(contentsOf: mp3)
+
+    let plain = run(["mend", mp3.path])
+    #expect(plain.code == 0)
+    #expect(plain.out.isEmpty)
+    #expect(plain.err.isEmpty)
+
+    let named = run(["mend", mp3.path, "--only", "index,silence"])
+    #expect(named.code == 0)
+    #expect(named.out.isEmpty)
+    #expect(named.err == "\(mp3.path): index and length are not checked in MP3 files\n")
+
+    let json = run(["mend", mp3.path, "--only=length", "--json"])
+    #expect(json.code == 0)
+    #expect(json.err == "\(mp3.path): index and length are not checked in MP3 files\n")
+    let reports = try JSONSerialization.jsonObject(with: Data(json.out.utf8)) as? [[String: Any]]
+    #expect((reports?.first?["refused"] as? [Any])?.isEmpty == true)
+
+    #expect(try Data(contentsOf: mp3) == before)
+    #expect(!FileManager.default.fileExists(atPath: undoURL(mp3).path))
+}

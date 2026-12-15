@@ -208,10 +208,13 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
     defer { try? FileManager.default.removeItem(at: mp3) }
     try Fixtures.makeMP3(frames: 50).write(to: mp3)
     #expect(try QuickCheck.findings(for: mp3).isEmpty)
+    // The index and length mends do not apply to an MP3: they are skipped, not refused.
     let outcome = try Mender.mend(mp3, only: [.index, .length])
     #expect(outcome.mended.isEmpty)
-    #expect(outcome.refused.count == 2)
-    #expect(outcome.refused.allSatisfy { $0.1 == "not an MP4 file" })
+    #expect(outcome.refused.isEmpty)
+    let all = try Mender.mend(mp3)
+    #expect(all.mended.isEmpty)
+    #expect(all.refused.isEmpty)
     let other = tempURL("a.wav")
     defer { try? FileManager.default.removeItem(at: other) }
     try Data(count: 64).write(to: other)

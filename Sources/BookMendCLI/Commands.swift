@@ -161,6 +161,9 @@ final class Runner {
         let name = item.display
         let quick: [Finding]
         do { quick = try QuickCheck.findings(for: item.url) } catch { return problem(name, reason(error)) }
+        if options.onlyGiven, !fileMends.isDisjoint(with: [.index, .length]), item.url.pathExtension.lowercased() == "mp3" {
+            console.err("\(name): index and length are not checked in MP3 files\n")
+        }
 
         if let notHandled = quick.first(where: { $0.fault == .notHandled }) {
             let why = notHandled.detail ?? "this file is not handled"

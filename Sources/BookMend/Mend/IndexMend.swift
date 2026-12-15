@@ -4,7 +4,6 @@ import Foundation
 /// only the `moov` box, and the offsets in it, are. Planning, applying and checking are
 /// separate, so `Mender` can put every mend of a call into one working copy.
 enum IndexMend {
-    private static let notMP4 = "not an MP4 file"
     private static let tooLarge = "the file is too large to move the index"
     /// Bytes compared at the start of each chunk of every track.
     private static let chunkHead = 16
@@ -22,12 +21,11 @@ enum IndexMend {
     /// Looks at the file and decides what to do, or refuses. Changes nothing.
     static func prepare(_ url: URL, index wantIndex: Bool, length wantLength: Bool,
                         into outcome: inout MendOutcome) throws -> Plan? {
-        let asked: [Fault] = (wantIndex ? [.indexAtEnd] : []) + (wantLength ? [.wrongLength] : [])
         switch url.pathExtension.lowercased() {
         case "m4b", "m4a":
             break
         case "mp3":
-            for fault in asked { outcome.refused.append((fault, notMP4)) }
+            // An MP3 has no index to move and no stated length to correct: nothing to do.
             return nil
         default:
             throw MP4Error.notMP4

@@ -10,6 +10,8 @@ struct Options: Equatable {
     var paths: [String] = []
     /// The mends selected: the default set, or what `--only` named. Used by `mend` only.
     var mends: Set<Mend> = Options.defaultMends
+    /// True when the mends were named with `--only`.
+    var onlyGiven = false
     var order: PartOrder?
     var allowReencode = false
     var dryRun = false
@@ -119,6 +121,7 @@ func parseArguments(_ arguments: [String]) -> ParseResult {
             return .usage("--only reencode needs --allow-reencode, because the original is replaced by a new file")
         }
         o.mends = mends
+        o.onlyGiven = only != nil
     }
     return .run(o)
 }
