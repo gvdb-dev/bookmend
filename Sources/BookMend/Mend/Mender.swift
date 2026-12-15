@@ -24,9 +24,18 @@ public enum Mender {
         dryRun: Bool = false,
         listen: ListenResult? = nil
     ) throws -> MendOutcome {
+        try mend(url, only: only, dryRun: dryRun, listen: listen, afterChange: nil)
+    }
+
+    /// As `mend`, with a hook that runs on the working copy after the changes are written and
+    /// before they are verified. For tests of the fail-safe path only.
+    static func mend(
+        _ url: URL, only: Set<Mend>, dryRun: Bool, listen: ListenResult?,
+        afterChange: ((URL) throws -> Void)?
+    ) throws -> MendOutcome {
         var outcome = MendOutcome()
         if only.contains(.silence) {
-            try SilenceMend.run(url, dryRun: dryRun, listen: listen, into: &outcome)
+            try SilenceMend.run(url, dryRun: dryRun, listen: listen, afterChange: afterChange, into: &outcome)
         }
         return outcome
     }
@@ -59,7 +68,8 @@ enum SilenceMend {
     private static let lead = 12
     private static let notListened = "the sound could not be listened through"
 
-    static func run(_ url: URL, dryRun: Bool, listen: ListenResult?, into outcome: inout MendOutcome) throws {
+    static func run(_ url: URL, dryRun: Bool, listen: ListenResult?,
+                    afterChange: ((URL) throws -> Void)?, into outcome: inout MendOutcome) throws {
         let ext = url.pathExtension.lowercased()
         guard ext == "m4b" || ext == "m4a" || ext == "mp3" else { return }
         let result = try listen ?? ListenThrough.findings(for: url)
@@ -88,6 +98,10 @@ enum SilenceMend {
             }
         }
         guard let plan, !plan.edits.isEmpty else { return }
+        // Silence never changes a size: refuse before anything is written if one would.
+        for edit in plan.edits where edit.replacement.count != edit.original.count {
+            throw VerifyError("a replacement is not the size of what it replaces")
+        }
         outcome.mended.append(.soundDamaged)
         if dryRun { return }
 
@@ -102,6 +116,8 @@ enum SilenceMend {
                 try handle.seek(toOffset: UInt64(edit.offset))
                 try handle.write(contentsOf: edit.replacement)
             }
+            try handle.close()
+            try afterChange?(copy)
         }, verify: { copy in
             try check(copy, plan: plan, originalSize: size)
             after = try SafeUpdate.sha256(of: copy)
@@ -128,7 +144,8 @@ enum SilenceMend {
         var replaced: [Int] = []
         for i in Set(damaged).sorted() {
             guard i >= 0, i < table.sizes.count else { throw MP4Error.malformed("packet \(i)") }
-            if table.descriptionIndices[i] != 1 { continue }
+            if table.descriptionIndices[i] != 1 { return .refused("damage in a second sound format is not mended") }
+            guard config.channels == 1 || config.channels == 2 else { return .refused("only mono and stereo are mended") }
             guard let silent = AACSilence.frame(channels: config.channels, size: table.sizes[i]) else {
                 return .refused("packet \(i) is too small to hold silence")
             }
@@ -146,12 +163,14 @@ enum SilenceMend {
         let frames = mp3.frames
         var edits: [Edit] = []
         var replaced: [Int] = []
-        var lastEnd = 0
         let bad = Set(damaged).sorted()
         for i in bad where i < 0 || i >= frames.count { throw MP3Error.noFrames }
-        // Walk the frames in order: a damaged frame is replaced, and so is every later frame
-        // whose main data starts, going back by main_data_begin, before the end of the last
-        // frame replaced (it would read from the silence).
+        // Walk the frames in order. A damaged frame is replaced, and so is every later frame
+        // whose main_data_begin reaches back over main-data bytes of a replaced frame (it would
+        // read from the silence). main_data_begin counts main-data bytes only, so going back
+        // skips each earlier frame's header, CRC and side info.
+        func mainDataSize(_ f: MP3Frame) -> Int { max(0, f.size - 4 - (f.hasCRC ? 2 : 0) - f.sideInfoSize) }
+        var isReplaced = [Bool](repeating: false, count: frames.count)
         var next = 0
         for (index, f) in frames.enumerated() {
             var replace = false
@@ -159,14 +178,22 @@ enum SilenceMend {
                 replace = true
                 next += 1
             } else if f.mainDataBegin > 0 {
-                let mainStart = f.offset + 4 + (f.hasCRC ? 2 : 0) + f.sideInfoSize
-                replace = mainStart - f.mainDataBegin < lastEnd
+                var need = f.mainDataBegin
+                var k = index - 1
+                while need > 0, k >= 0 {
+                    let size = mainDataSize(frames[k])
+                    if size > 0 {
+                        if isReplaced[k] { replace = true; break }
+                        need -= size
+                    }
+                    k -= 1
+                }
             }
             if replace {
                 edits.append(Edit(offset: f.offset, original: try file.bytes(f.offset..<(f.offset + f.size)),
                                   replacement: MP3Silence.frame(like: f, in: file)))
                 replaced.append(index)
-                lastEnd = f.offset + f.size
+                isReplaced[index] = true
             }
         }
         for j in mp3.junk {
