@@ -37,13 +37,13 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 
 @Test func aCleanFileHasNoQuickFindings() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     #expect(try QuickCheck.findings(for: url).isEmpty)
 }
 
 @Test func indexAtEndIsFound() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.moveIndexToEnd(url)
     #expect(try faults(url) == [.indexAtEnd])
     #expect(try MP4Audio(url).packets.sizes.count > 1000)
@@ -52,7 +52,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 @Test func indexIsMovedAndSoundUntouched() throws {
     let url = try aac()
     let original = tempURL("original.m4a")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.moveIndexToEnd(url)
     try FileManager.default.copyItem(at: url, to: original)
     let shaBefore = try SafeUpdate.sha256(of: url)
@@ -78,7 +78,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 
 @Test func anIndexAlreadyInFrontIsLeftAlone() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let before = try SafeUpdate.sha256(of: url)
     let outcome = try Mender.mend(url, only: [.index, .length])
     #expect(outcome.mended.isEmpty && outcome.refused.isEmpty && outcome.undo == nil)
@@ -87,7 +87,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 
 @Test func dryRunOfIndexAndLengthChangesNothing() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.moveIndexToEnd(url)
     try Fixtures.setMovieDuration(url, seconds: 3600)
     let before = try SafeUpdate.sha256(of: url)
@@ -99,7 +99,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 
 @Test func wrongLengthIsFound() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.setMovieDuration(url, seconds: 3600)
     let found = try QuickCheck.findings(for: url)
     #expect(found.map(\.fault) == [.wrongLength])
@@ -110,7 +110,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 @Test func lengthIsMended() throws {
     let url = try aac()
     let original = tempURL("original.m4a")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.setMovieDuration(url, seconds: 3600, media: true)
     try FileManager.default.copyItem(at: url, to: original)
     let shaBefore = try SafeUpdate.sha256(of: url)
@@ -132,7 +132,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 @Test func indexAndLengthTogetherUndoInOneStep() throws {
     let url = try aac()
     let original = tempURL("original.m4a")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.moveIndexToEnd(url)
     try Fixtures.setMovieDuration(url, seconds: 3600, media: true)
     try FileManager.default.copyItem(at: url, to: original)
@@ -148,7 +148,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 
 @Test func silenceIndexAndLengthShareOneUndoRecord() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.corrupt(url, packets: 200..<210)
     try Fixtures.moveIndexToEnd(url)
     try Fixtures.setMovieDuration(url, seconds: 3600)
@@ -162,7 +162,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 
 @Test func aFailedCheckAfterTheChangeLeavesTheFileAlone() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.moveIndexToEnd(url)
     let before = try SafeUpdate.sha256(of: url)
     #expect(throws: SilenceMend.VerifyError.self) {
@@ -180,7 +180,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 @Test func fragmentedIsNotHandled() throws {
     let src = try aac()
     let url = tempURL("fragmented.m4a")
-    defer { try? FileManager.default.removeItem(at: src); try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: src); try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try MP4Surgery.appendMoof(from: src, to: url)
     let found = try QuickCheck.findings(for: url)
     #expect(found.map(\.fault) == [.notHandled])
@@ -194,7 +194,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 
 @Test func moreThanTwoChannelsIsNotHandled() throws {
     let url = tempURL("surround.m4a")
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.makeAAC(at: url, seconds: 2)
     try Fixtures.setChannelCount(url, channels: 6)
     try Fixtures.moveIndexToEnd(url)
@@ -236,7 +236,7 @@ private func biggerMoov(_ url: URL, by extra: Int) throws -> Data {
 @Test func aLargerIndexInFrontShiftsEveryChunkOffset() throws {
     let url = try aac()
     let original = tempURL("original.m4a")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.moveIndexToEnd(url)
     try FileManager.default.copyItem(at: url, to: original)
     let moov = try biggerMoov(url, by: 100_000)
@@ -264,7 +264,7 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
 @Test func aLargerIndexWhereItIsUsesTheFollowingFreeBox() throws {
     let url = try aac()
     let original = tempURL("original.m4a")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try FileManager.default.copyItem(at: url, to: original)
     #expect(try topTypes(url) == ["ftyp", "moov", "free", "mdat"])
     let size = try MappedFile(url).count
@@ -276,7 +276,7 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
 @Test func aLargerIndexThanTheFreeBoxRewritesTheFile() throws {
     let url = try aac()
     let original = tempURL("original.m4a")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try FileManager.default.copyItem(at: url, to: original)
     let size = try MappedFile(url).count
     try writeAndUndo(url, original: original, moov: try biggerMoov(url, by: 500_000))
@@ -286,7 +286,7 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
 @Test func aSmallerIndexGivesBytesToTheFreeBox() throws {
     let url = try aac()
     let original = tempURL("original.m4a")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try FileManager.default.copyItem(at: url, to: original)
     let o = try MP4Audio(original).moov
     let smaller = try MappedFile(original).bytes(o.start..<(o.start + o.size))
@@ -296,7 +296,7 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
 
 @Test func anOffsetPastFourGigabytesIsRefused() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     var moov = try MappedFile(url).bytes({ let m = try! MP4Audio(url).moov; return m.start..<(m.start + m.size) }())
     #expect(throws: MP4Error.malformed("stco overflow")) {
         try MovieWriter.shiftChunkOffsets(in: &moov) { $0 + 0xFFFF_FFFF }
@@ -315,7 +315,7 @@ private func chunkBytes(_ url: URL) throws -> [[Data]] {
 
 @Test func everyTracksChunksStillPointAtTheSameBytes() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addTextTrack(url)
     try Fixtures.moveIndexToEnd(url)
     let before = try chunkBytes(url)
@@ -356,7 +356,7 @@ private func chunkBytes(_ url: URL) throws -> [[Data]] {
 
 @Test func silenceAndIndexInOneCallReadTheSilenceAtTheNewOffsets() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.corrupt(url, packets: 200..<210)
     try Fixtures.moveIndexToEnd(url)
     let outcome = try Mender.mend(url, only: [.silence, .index])
@@ -368,7 +368,7 @@ private func chunkBytes(_ url: URL) throws -> [[Data]] {
 
 @Test func aLengthTooLongForTheFileIsRefusedNotThrown() throws {
     let url = try aac()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.moveIndexToEnd(url)
     // A huge movie timescale: 30 s no longer fits the 32 bit duration.
     let f = try MappedFile(url)

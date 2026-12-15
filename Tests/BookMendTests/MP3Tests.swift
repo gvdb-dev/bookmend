@@ -11,7 +11,7 @@ private func write(_ data: Data) throws -> URL {
 
 @Test func scansFramesAfterTheTag() throws {
     let url = try write(Fixtures.makeMP3(frames: 100))
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
     #expect(mp3.frames.count == 100)
     #expect(mp3.frames[0].offset == Fixtures.mp3TagSize)
@@ -30,7 +30,7 @@ private func write(_ data: Data) throws -> URL {
     let at = Fixtures.mp3TagSize + 4 + 17
     data.replaceSubrange(at..<at + 4, with: Data("Xing".utf8))
     let url = try write(data)
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
     #expect(mp3.frames.count == 19)
     #expect(mp3.frames[0].offset == Fixtures.mp3TagSize + 418 || mp3.frames[0].offset == Fixtures.mp3TagSize + 417)
@@ -40,7 +40,7 @@ private func write(_ data: Data) throws -> URL {
 
 @Test func findsJunk() throws {
     let url = try write(Fixtures.makeMP3(frames: 30, junkAfter: [10: 37]))
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
     #expect(mp3.frames.count == 30)
     #expect(mp3.junk.count == 1)
@@ -61,7 +61,7 @@ private func write(_ data: Data) throws -> URL {
     var data = clean
     data.insert(contentsOf: junk, at: at)
     let url = try write(data)
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
     #expect(mp3.frames.count == 10)
     #expect(mp3.junk == [at..<at + 40])
@@ -69,7 +69,7 @@ private func write(_ data: Data) throws -> URL {
 
 @Test func readsMainDataBegin() throws {
     let url = try write(Fixtures.makeMP3(frames: 20, mainDataBegin: [3: 300, 7: 1, 8: 511]))
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
     #expect(mp3.frames[3].mainDataBegin == 300)
     #expect(mp3.frames[7].mainDataBegin == 1)
@@ -86,7 +86,7 @@ private func write(_ data: Data) throws -> URL {
         data.append(Data(count: 413))
     }
     let url = try write(data)
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     #expect(throws: MP3Error.self) { try MP3Audio(url) }
 }
 
@@ -99,7 +99,7 @@ private func write(_ data: Data) throws -> URL {
     data.append(crcFrame)
     data.append(Fixtures.makeMP3(frames: 2).dropFirst(Fixtures.mp3TagSize))
     let url = try write(data)
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
     let file = try MappedFile(url)
     let crc = try #require(mp3.frames.first { $0.offset == crcAt })
@@ -118,7 +118,7 @@ private func write(_ data: Data) throws -> URL {
 
 @Test func cleanMP3DecodesFromTheFirstFrameAndAfterAReset() throws {
     let url = try write(Fixtures.makeMP3(frames: 100))
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
     let file = try MappedFile(url)
     let decoder = try PacketDecoder(mp3SampleRate: 44100, channels: 2)
@@ -135,7 +135,7 @@ private func isOK(_ r: DecodeResult) -> Bool { if case .ok = r { true } else { f
 
 private func decodeLoop(stereo: Bool, mainDataBegin: [Int: Int] = [:]) throws -> (first: [DecodeResult], again: [DecodeResult]) {
     let url = try write(Fixtures.makeMP3(frames: 100, mainDataBegin: mainDataBegin, stereo: stereo))
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
     #expect(mp3.channels == (stereo ? 2 : 1))
     #expect(mp3.frames[0].sideInfoSize == (stereo ? 32 : 17))
@@ -176,7 +176,7 @@ private func decodeLoop(stereo: Bool, mainDataBegin: [Int: Int] = [:]) throws ->
         var data = clean
         data.insert(contentsOf: Data(fake) + Data(count: 40), at: at)
         let url = try write(data)
-        defer { try? FileManager.default.removeItem(at: url) }
+        defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
         let mp3 = try MP3Audio(url)
         #expect(mp3.frames.count == 12, "\(fake)")
         #expect(mp3.junk == [at..<at + 44], "\(fake)")
@@ -211,7 +211,7 @@ private func decodeLoop(stereo: Bool, mainDataBegin: [Int: Int] = [:]) throws ->
     data.append(tail)
     data.insert(contentsOf: id3, at: after4)
     let url = try write(data)
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
     #expect(mp3.frames.count == 20)
     #expect(mp3.junk.isEmpty, "\(mp3.junk)")

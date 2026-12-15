@@ -65,7 +65,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 
 @Test func readsBothLists() async throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let list: [(Double, String)] = [(0, "Opening"), (10, "The middle"), (20.5, "Café at the end")]
     try Fixtures.addQuickTimeChapters(url, list)
     try Fixtures.addNeroChapters(url, list)
@@ -80,7 +80,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 
 @Test func aFileWithoutChapterListsHasNoChapterFindings() throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     #expect(try lists(url).quickTime == nil && lists(url).nero == nil)
     #expect(try QuickCheck.findings(for: url).isEmpty)
     #expect(try Mender.plannedChapters(for: url) == nil)
@@ -89,7 +89,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 
 @Test func disagreeingListsAreFound() throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (20, "C")])
     try Fixtures.addNeroChapters(url, [(0, "A"), (12, "B"), (20, "C")])
     let found = try QuickCheck.findings(for: url)
@@ -104,7 +104,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 
 @Test func pastTheEndIsBroken() throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addNeroChapters(url, [(0, "A"), (10, "B"), (40, "C")])
     let found = try QuickCheck.findings(for: url)
     #expect(found == [Finding(fault: .chaptersBroken, detail: "Nero list: chapter 3 starts after the end", spans: [])])
@@ -135,7 +135,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 
 @Test func aBackwardStartInAShortBookIsRefused() throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addNeroChapters(url, [(0, "A"), (20, "B"), (10, "C")])
     #expect(try QuickCheck.findings(for: url).map(\.detail) == ["Nero list: chapter 3 starts before chapter 2"])
     let before = try SafeUpdate.sha256(of: url)
@@ -176,7 +176,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 @Test func mendWritesTheChosenListToBoth() async throws {
     let url = try book()
     let original = tempURL("original.m4b")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     // The QuickTime list has a chapter of no length; the Nero list is whole, with other titles.
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D")])
     let nero: [(Double, String)] = [(0, "Alpha"), (10, "Beta"), (20, "Gamma")]
@@ -210,7 +210,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 @Test func aQuickTimeListThatOnlyLosesChaptersKeepsItsOwnSamples() async throws {
     let url = try book()
     let original = tempURL("original.m4b")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D"), (45, "E")])
     try FileManager.default.copyItem(at: url, to: original)
     let shaBefore = try SafeUpdate.sha256(of: url)
@@ -232,7 +232,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 @Test func oneListIsCleanedAndNoneAdded() throws {
     let url = try book()
     let original = tempURL("original.m4b")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addNeroChapters(url, [(0, "A"), (10, "B"), (10, "C"), (40, "D")])
     try FileManager.default.copyItem(at: url, to: original)
     let outcome = try Mender.mend(url)
@@ -250,7 +250,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 @Test func chaptersLengthAndIndexInOneMend() async throws {
     let url = try book()
     let original = tempURL("original.m4b")
-    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (40, "B")])
     try Fixtures.addNeroChapters(url, [(0, "One"), (15, "Two")])
     try Fixtures.moveIndexToEnd(url)
@@ -277,7 +277,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 
 @Test func aDryRunChangesNothing() throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addNeroChapters(url, [(0, "A"), (40, "B")])
     let before = try SafeUpdate.sha256(of: url)
     let outcome = try Mender.mend(url, only: [.chapters], dryRun: true)
@@ -301,7 +301,7 @@ private func otherTracks(_ url: URL) throws -> [Data] {
 
 @Test func aPictureTrackNamedFirstIsSkippedAndLeftAlone() async throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D")], pictureFirst: true)
     #expect(matches(try lists(url).quickTime, chapters([(0, "A"), (10, "B"), (10, "C"), (20, "D")])))
     let pictures = try otherTracks(url)
@@ -319,7 +319,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
 
 @Test func aPlainEditListIsKeptAsLongAsTheTrack() async throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (40, "C")], editList: [(5, 0)])
     let outcome = try Mender.mend(url, only: [.chapters])
     #expect(outcome.mended == [.chaptersBroken])
@@ -335,7 +335,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
 
 @Test func anEditListThatShiftsTheTrackIsRefusedButNeroIsMended() throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C")], editList: [(30_000, 500)])
     try Fixtures.addNeroChapters(url, [(0, "X"), (10, "Y"), (40, "Z")])
     let qtBefore = try lists(url).quickTime
@@ -349,7 +349,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
 
 @Test func aFirstChapterAfterTheStartStillMendsNero() throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     // QuickTime has two broken chapters, Nero one, so Nero is chosen; it starts at 5 s.
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (40, "B"), (50, "C")])
     try Fixtures.addNeroChapters(url, [(5, "X"), (15, "Y"), (15, "Z")])
@@ -364,7 +364,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
 
 @Test func anUnreadableNeroListIsReportedAndTheIndexStillMoves() throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addNeroChapters(url, [(0, "A"), (10, "B")])
     // Claim 200 chapters in a list that holds two.
     var d = try Data(contentsOf: url)
@@ -385,7 +385,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
 
 @Test func aLongTitleIsCutForTheNeroList() throws {
     let url = try book()
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let long = String(repeating: "é", count: 150) // 300 bytes of UTF-8
     try Fixtures.addQuickTimeChapters(url, [(0, long), (10, "B")])
     try Fixtures.addNeroChapters(url, [(0, "A"), (12, "B")])

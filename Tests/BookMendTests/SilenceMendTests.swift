@@ -27,7 +27,7 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func silencedFileDecodesCleanly() throws {
     let url = try aac(corrupting: [200..<210])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let before = try Data(contentsOf: url)
     let table = try MP4Audio(url).packets
     #expect(try !clean(url))
@@ -53,7 +53,7 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func undoGivesTheOriginalBack() throws {
     let url = try aac(corrupting: [200..<210])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let before = try Data(contentsOf: url)
     let shaBefore = try SafeUpdate.sha256(of: url)
     let outcome = try Mender.mend(url)
@@ -65,7 +65,7 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func firstAndLastPacket() throws {
     let url = tempURL("ends.m4a")
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.makeAAC(at: url, seconds: 10)
     let n = try MP4Audio(url).packets.sizes.count
     try Fixtures.corrupt(url, packets: 0..<2)
@@ -77,7 +77,7 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func heAACIsRefused() throws {
     let url = try aac(seconds: 20, corrupting: [100..<105], heAAC: true)
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let before = try Data(contentsOf: url)
     let outcome = try Mender.mend(url)
     #expect(outcome.mended.isEmpty)
@@ -90,7 +90,7 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func mp3BadFrameAndItsReservoirFollower() throws {
     let url = try mp3(mainDataBegin: [51: 300])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.corruptMP3(url, frames: 50..<51)
     let frames = try MP3Audio(url).frames
     let before = try Data(contentsOf: url)
@@ -114,7 +114,7 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func mp3JunkIsZeroed() throws {
     let url = try mp3(junkAfter: [40: 300])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let junk = try #require(try MP3Audio(url).junk.first)
     var data = try Data(contentsOf: url)
     data.replaceSubrange(junk, with: Data(repeating: 0x55, count: junk.count))
@@ -150,7 +150,7 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func secondMendFindsNothing() throws {
     let url = try aac(corrupting: [200..<210])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     _ = try Mender.mend(url)
     let once = try Data(contentsOf: url)
     let again = try Mender.mend(url)
@@ -161,14 +161,14 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func cleanFileIsUntouched() throws {
     let url = try aac(seconds: 5)
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let outcome = try Mender.mend(url)
     #expect(outcome.mended.isEmpty && outcome.undo == nil)
 }
 
 @Test func unlistenedDamageIsRefused() throws {
     let url = try aac(seconds: 10, corrupting: [100..<103])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let before = try Data(contentsOf: url)
     var listen = try ListenThrough.findings(for: url)
     listen.listened = false
@@ -181,7 +181,7 @@ private func clean(_ url: URL) throws -> Bool {
 @Test func outOfRangePacketIsRejectedAndTheFileIsLeftAlone() throws {
     // A damaged index outside the file throws, and the file is untouched.
     let url = try aac(seconds: 10, corrupting: [100..<103])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let before = try Data(contentsOf: url)
     var listen = try ListenThrough.findings(for: url)
     listen.damagedPackets.append(Int.max)
@@ -191,7 +191,7 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func verifyRejectsACopyThatStillFailsToDecode() throws {
     let url = try aac(seconds: 10, corrupting: [100..<103])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp4 = try MP4Audio(url)
     let t = mp4.packets
     let file = try MappedFile(url)
@@ -212,7 +212,7 @@ private func clean(_ url: URL) throws -> Bool {
     // into 51 only (51 is replaced by then): replaced. 54 reaches into 53 only: kept. 57 reaches
     // back 600 bytes over 56 and 55 (about 396 each), never 52: kept.
     let url = try mp3(mainDataBegin: [51: 10, 52: 100, 54: 5, 57: 600])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.corruptMP3(url, frames: 50..<51)
     let frames = try MP3Audio(url).frames
     let original = try Data(contentsOf: url)
@@ -226,7 +226,7 @@ private func clean(_ url: URL) throws -> Bool {
 @Test func mp3ReachOverAKeptFrameIntoTheDamageIsReplaced() throws {
     // Frame 52 reaches back 500 main-data bytes: over all of frame 51 (kept) into frame 50's.
     let url = try mp3(mainDataBegin: [52: 500])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.corruptMP3(url, frames: 50..<51)
     let frames = try MP3Audio(url).frames
     let changed = try #require(try Mender.mend(url).undo).soundChanges.map(\.offset)
@@ -235,7 +235,7 @@ private func clean(_ url: URL) throws -> Bool {
 
 @Test func secondFormatDamageIsRefused() throws {
     let url = try aac(seconds: 10, corrupting: [100..<103])
-    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addSecondSampleEntry(url)
     try Fixtures.useSecondDescription(from: 1, url)
     let before = try Data(contentsOf: url)
