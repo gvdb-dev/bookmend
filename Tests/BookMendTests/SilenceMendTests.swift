@@ -351,8 +351,13 @@ private func removeAll(_ url: URL) {
 }
 
 @Test func aRecordThatCannotBeProvenRefusesTheMend() throws {
-    let url = try aac(corrupting: [200..<210])
-    defer { removeAll(url) }
+    // In a folder of its own, so another test's working files are not counted as leftovers.
+    let made = try aac(corrupting: [200..<210])
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bookmend-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appendingPathComponent(made.lastPathComponent)
+    try FileManager.default.moveItem(at: made, to: url)
     let before = try Data(contentsOf: url)
     // A change no record covers, in a box no check reads: only the proof can see it.
     #expect(throws: UndoError.notProven) {
