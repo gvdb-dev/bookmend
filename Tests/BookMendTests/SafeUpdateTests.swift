@@ -422,3 +422,21 @@ private func realClone(_ a: URL, _ b: URL) -> Int32 { clonefile(a.path, b.path, 
     let failing: (String, String, [UInt8]) -> Int32 = { _, _, _ in errno = EPERM; return -1 }
     #expect(throws: (any Error).self) { try SafeUpdate.copyAttributes(from: source, to: dest, set: failing) }
 }
+
+@Test func provingARecordOnALargeFileKeepsMemoryFlat() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("large.mp3")
+    #expect(FileManager.default.createFile(atPath: url.path, contents: nil))
+    let handle = try FileHandle(forWritingTo: url)
+    try handle.truncate(atOffset: 1 << 30)
+    try handle.close()
+    let zeros = "49bc20df15e412a64472421e13fe86ff1c5165e18b2afccf160d4dc19fe68a14"
+    let record = UndoRecord(fileName: "large.mp3", sha256Before: zeros, sha256After: zeros)
+
+    let before = physicalFootprint()
+    let proven = try Undo.restores(record, from: url)
+    let grew = physicalFootprint() - before
+    #expect(proven)
+    #expect(grew < 128 << 20, "the footprint grew by \(grew >> 20) MB while proving over 1 GiB")
+}
