@@ -35,6 +35,16 @@ private func removeFromTrash(_ urls: [URL]) {
     for u in urls { try? FileManager.default.removeItem(at: u) }
 }
 
+/// Removes what a mend in the folder put in the Trash, by the URLs its undo file holds, and
+/// nothing else. Register it first, so it runs even when a test stops early.
+private func cleanTrash(of folder: URL) {
+    let file = folder.appendingPathComponent(".bookmend-parts-undo.json")
+    guard let data = try? Data(contentsOf: file), let record = try? JSONDecoder().decode(PartsUndoFile.self, from: data) else { return }
+    removeFromTrash(record.trashed.compactMap { $0.trashURL.flatMap { URL(string: $0) } })
+}
+
+private struct Injected: Error {}
+
 // MARK: Track numbers
 
 @Test func readsMP4TrackAndDisc() throws {
@@ -72,8 +82,7 @@ private func removeFromTrash(_ urls: [URL]) {
     let found = try Parts.findings(in: dir)
     #expect(found.count == 1)
     #expect(found[0].fault == .mixedFormats)
-    #expect(found[0].detail?.contains("04.m4a") == true)
-    #expect(found[0].detail?.contains("01.m4a") == false)
+    #expect(found[0].detail == "Most of the book is mp4a.40.2, 44100 Hz, stereo; 04.m4a (mp4a.40.2, 22050 Hz, mono) differ.")
 }
 
 @Test func gapIsMissing() throws {
@@ -84,7 +93,7 @@ private func removeFromTrash(_ urls: [URL]) {
     try m4a(dir, "04.m4a", seconds: 0.7, track: 4)
     let found = try Parts.findings(in: dir)
     #expect(found.map(\.fault) == [.partMissing])
-    #expect(found[0].detail?.contains("3") == true)
+    #expect(found[0].detail == "Track number 3 missing.")
 }
 
 @Test func totalAboveFileCountIsMissing() throws {
@@ -94,7 +103,7 @@ private func removeFromTrash(_ urls: [URL]) {
     try mp3(dir, "b.mp3", frames: 21, track: "2/3")
     let found = try Parts.findings(in: dir)
     #expect(found.map(\.fault) == [.partMissing])
-    #expect(found[0].detail?.contains("3") == true)
+    #expect(found[0].detail == "Track number 3 missing.")
 }
 
 @Test func sameSoundIsDuplicated() throws {
@@ -105,8 +114,7 @@ private func removeFromTrash(_ urls: [URL]) {
     try mp3(dir, "03 b again.mp3", frames: 40, track: "2/2", version: 3)
     let found = try Parts.findings(in: dir)
     #expect(found.map(\.fault) == [.partDuplicated])
-    #expect(found[0].detail?.contains("03 b again.mp3") == true)
-    #expect(found[0].detail?.contains("02 b.mp3") == true)
+    #expect(found[0].detail == "03 b again.mp3 has the same sound as 02 b.mp3.")
     let one = try Parts.soundHash(dir.appendingPathComponent("02 b.mp3"))
     let two = try Parts.soundHash(dir.appendingPathComponent("03 b again.mp3"))
     #expect(one == two)
@@ -119,7 +127,7 @@ private func removeFromTrash(_ urls: [URL]) {
     for i in 1...12 { try mp3(dir, "Track \(i).mp3", frames: 10 + i) }
     let found = try Parts.findings(in: dir)
     #expect(found.map(\.fault) == [.partsOrder])
-    #expect(found[0].detail?.contains("Track 10") == true)
+    #expect(found[0].detail == "Sorted plainly, \"Track 10.mp3\" comes where \"Track 2.mp3\" should.")
 }
 
 @Test func paddedNamesAreFine() throws {
@@ -233,7 +241,7 @@ private func removeFromTrash(_ urls: [URL]) {
     try Data("x".utf8).write(to: dir.appendingPathComponent("1 - B"))
     // The taken name has the part's extension only when it is a different file: use a folder.
     try FileManager.default.createDirectory(at: dir.appendingPathComponent("2 - C.mp3"), withIntermediateDirectories: true)
-    #expect(throws: PartsError.self) { try Mender.mendParts(in: dir, order: .names, dryRun: false) }
+    #expect(throws: PartsError.nameTaken("2 - C.mp3")) { try Mender.mendParts(in: dir, order: .names, dryRun: false) }
     #expect(try names(dir) == ["1 - B", "1 - B.mp3.bak", "2 - C.mp3", "B.mp3", "C.mp3"])
 }
 
@@ -256,7 +264,7 @@ private func removeFromTrash(_ urls: [URL]) {
 
 @Test func duplicateGoesToTrash() throws {
     let dir = try makeFolder()
-    defer { try? FileManager.default.removeItem(at: dir) }
+    defer { cleanTrash(of: dir); try? FileManager.default.removeItem(at: dir) }
     try mp3(dir, "01 a.mp3", frames: 30, track: "1")
     try mp3(dir, "02 b.mp3", frames: 40, track: "2")
     try mp3(dir, "03 b again.mp3", frames: 40, track: "2")
@@ -267,11 +275,10 @@ private func removeFromTrash(_ urls: [URL]) {
     let out = try Mender.mendParts(in: dir, order: .tracks, dryRun: false)
     #expect(out.trashed == ["03 b again.mp3"])
     let undo = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: out.undoFile!))
-    let trashURLs = undo.trashed.compactMap { URL(string: $0.trashURL) }
-    defer { removeFromTrash(trashURLs) }
+    let trashURLs = undo.trashed.compactMap { $0.trashURL.flatMap { URL(string: $0) } }
     #expect(trashURLs.count == 1)
     #expect(FileManager.default.fileExists(atPath: trashURLs[0].path))
-    // The kept file is the one whose name sorts first; the rest is renamed in order.
+    // The copy with no suffix is kept; the rest is renamed in order.
     #expect(try names(dir) == ["1 - a.mp3", "2 - b.mp3"])
     #expect(try Parts.findings(in: dir).isEmpty)
 
@@ -283,12 +290,12 @@ private func removeFromTrash(_ urls: [URL]) {
 
 @Test func undoReportsATrashedFileThatIsGone() throws {
     let dir = try makeFolder()
-    defer { try? FileManager.default.removeItem(at: dir) }
+    defer { cleanTrash(of: dir); try? FileManager.default.removeItem(at: dir) }
     try mp3(dir, "a.mp3", frames: 30)
     try mp3(dir, "b.mp3", frames: 30)
     let out = try Mender.mendParts(in: dir, order: .names, dryRun: false)
     let undo = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: out.undoFile!))
-    for t in undo.trashed { removeFromTrash([URL(string: t.trashURL)!]) }
+    for t in undo.trashed { removeFromTrash([URL(string: t.trashURL!)!]) }
     let notes = try Mender.unmendParts(in: dir)
     #expect(notes.count == 1)
     #expect(notes[0].contains("b.mp3"))
@@ -301,6 +308,144 @@ private func removeFromTrash(_ urls: [URL]) {
     defer { try? FileManager.default.removeItem(at: dir) }
     try mp3(dir, "a.mp3", frames: 11, track: "1")
     try mp3(dir, "b.mp3", frames: 12)
-    #expect(throws: PartsError.self) { try Mender.mendParts(in: dir, order: .tracks, dryRun: false) }
+    #expect(throws: PartsError.noTrackNumber("b.mp3")) { try Mender.mendParts(in: dir, order: .tracks, dryRun: false) }
     #expect(try names(dir) == ["a.mp3", "b.mp3"])
+}
+
+@Test func copyWithASuffixIsTheOneTrashed() throws {
+    let dir = try makeFolder()
+    defer { cleanTrash(of: dir); try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "02 b (1).mp3", frames: 40, track: "2")
+    try mp3(dir, "02 b.mp3", frames: 40, track: "2")
+    try mp3(dir, "01 a.mp3", frames: 30, track: "1")
+    #expect(try Parts.findings(in: dir).map(\.detail) == ["02 b (1).mp3 has the same sound as 02 b.mp3."])
+    let out = try Mender.mendParts(in: dir, order: .tracks, dryRun: false)
+    #expect(out.trashed == ["02 b (1).mp3"])
+    #expect(try names(dir) == ["1 - a.mp3", "2 - b.mp3"])
+}
+
+@Test func allCopiesWithSuffixesKeepTheFirst() throws {
+    let dir = try makeFolder()
+    defer { cleanTrash(of: dir); try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "a (1).mp3", frames: 40)
+    try mp3(dir, "a (2).mp3", frames: 40)
+    #expect(try Mender.mendParts(in: dir, order: .names, dryRun: true).trashed == ["a (2).mp3"])
+}
+
+@Test func suffixDetection() {
+    for n in ["a (1).mp3", "a copy.mp3", "a Copy 12.m4a", "a (12)"] { #expect(Parts.hasCopySuffix(n), "\(n)") }
+    for n in ["a.mp3", "a (x).mp3", "copy.mp3", "a copyright.mp3"] { #expect(!Parts.hasCopySuffix(n), "\(n)") }
+}
+
+// MARK: Journal
+
+@Test func failureInPhaseTwoRollsBackCleanly() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "1 - B.mp3", frames: 11, track: "2")
+    try mp3(dir, "2 - A.mp3", frames: 12, track: "1")
+    try mp3(dir, "C.mp3", frames: 13, track: "3")
+    let originals = try names(dir)
+    #expect(throws: PartsError.self) {
+        try Mender.mendParts(in: dir, order: .tracks, dryRun: false) { stage in
+            if stage == .beforeFinal(1) { throw Injected() }
+        }
+    }
+    #expect(try names(dir) == originals)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == originals)
+}
+
+@Test func interruptionAfterPhaseOneCanBeUndone() throws {
+    let dir = try makeFolder()
+    defer { cleanTrash(of: dir); try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "1 - B.mp3", frames: 11, track: "2")
+    try mp3(dir, "2 - A.mp3", frames: 12, track: "1")
+    try mp3(dir, "C.mp3", frames: 13, track: "3")
+    try mp3(dir, "C copy.mp3", frames: 13, track: "3")
+    let originals = try names(dir)
+    #expect(throws: PartsInterrupted.self) {
+        try Mender.mendParts(in: dir, order: .tracks, dryRun: false) { if $0 == .afterPhase1 { throw PartsInterrupted() } }
+    }
+    #expect(try names(dir).isEmpty)  // everything is under hidden temporary names
+    try Mender.unmendParts(in: dir)
+    #expect(try names(dir) == originals)
+    #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(".bookmend-parts-undo.json").path))
+}
+
+@Test func interruptionInPhaseTwoCanBeUndone() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "1 - B.mp3", frames: 11, track: "2")
+    try mp3(dir, "2 - A.mp3", frames: 12, track: "1")
+    let originals = try names(dir)
+    #expect(throws: PartsInterrupted.self) {
+        try Mender.mendParts(in: dir, order: .tracks, dryRun: false) { if $0 == .beforeFinal(1) { throw PartsInterrupted() } }
+    }
+    try Mender.unmendParts(in: dir)
+    #expect(try names(dir) == originals)
+}
+
+@Test func undoThatCannotFindAFileSaysSoAndKeepsTheJournal() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "B.mp3", frames: 11)
+    try mp3(dir, "A.mp3", frames: 12)
+    let out = try Mender.mendParts(in: dir, order: .names, dryRun: false)
+    try FileManager.default.removeItem(at: dir.appendingPathComponent("2 - B.mp3"))
+    #expect(throws: PartsError.self) { try Mender.unmendParts(in: dir) }
+    #expect(try names(dir) == ["A.mp3"])
+    #expect(FileManager.default.fileExists(atPath: out.undoFile!.path))
+}
+
+@Test func unreadablePartIsNamedInTheError() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "a.mp3", frames: 11)
+    try Data("not sound".utf8).write(to: dir.appendingPathComponent("b.mp3"))
+    do {
+        _ = try Mender.mendParts(in: dir, order: .names, dryRun: false)
+        Issue.record("should have thrown")
+    } catch let e as PartsError {
+        guard case .unreadable(let name, _) = e else { Issue.record("\(e)"); return }
+        #expect(name == "b.mp3")
+        #expect(e.errorDescription?.hasPrefix("\"b.mp3\" cannot be read") == true)
+    }
+    #expect(try names(dir) == ["a.mp3", "b.mp3"])
+}
+
+// MARK: Plain sorting, numbers
+
+@Test func accentedAndCyrillicNamesPaddedAreInOrder() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let nfc = "Caf\u{e9}"
+    let nfd = "Cafe\u{301}"
+    try mp3(dir, "01 \(nfc).mp3", frames: 11)
+    try mp3(dir, "02 \(nfd).mp3", frames: 12)
+    try mp3(dir, "03 Глава.mp3", frames: 13)
+    try mp3(dir, "04 Эпилог.mp3", frames: 14)
+    try mp3(dir, "05 \u{c9}t\u{e9}.mp3", frames: 15)
+    #expect(try Parts.findings(in: dir).isEmpty)
+}
+
+@Test func hugeNumbersAreUnreadableAndGapsAreCapped() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let a = try mp3(dir, "a.mp3", frames: 11, track: "1/4000000000")
+    #expect(TrackNumbers.read(a) == TrackNumber(track: 1, total: nil, disc: nil))
+    let b = try mp3(dir, "b.mp3", frames: 12, track: "70000")
+    #expect(TrackNumbers.read(b).track == nil)
+    try mp3(dir, "c.mp3", frames: 13, track: "9999")
+    let found = try Parts.findings(in: dir)
+    #expect(found.first?.fault == .partMissing)
+    #expect(found.first?.detail == "Track numbers 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 and 9987 more missing.")
+}
+
+@Test func leadingNumbersGoWithDashes() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "1 \u{2013} One.mp3", frames: 11)
+    try mp3(dir, "2\u{2014}Two.mp3", frames: 12)
+    _ = try Mender.mendParts(in: dir, order: .names, dryRun: false)
+    #expect(try names(dir) == ["1 - One.mp3", "2 - Two.mp3"])
 }

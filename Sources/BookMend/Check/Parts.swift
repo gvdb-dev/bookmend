@@ -49,10 +49,20 @@ public enum Parts {
         return r == .orderedSame ? a < b : r == .orderedAscending
     }
 
-    /// What a plain sort of the names does, as a simple player would: letters without case, no digit runs.
+    /// What a plain sort of the names does, as a simple player would: the same localized,
+    /// case-insensitive comparison as `naturalLess` but without reading digit runs as numbers,
+    /// so only digit runs can make the two differ.
     static func plainLess(_ a: String, _ b: String) -> Bool {
-        let r = a.compare(b, options: [.caseInsensitive, .literal])
+        let r = a.compare(b, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                          range: nil, locale: Locale.current)
         return r == .orderedSame ? a < b : r == .orderedAscending
+    }
+
+    /// True for a name that ends " (2)", " copy" or " copy 2" before the extension.
+    static func hasCopySuffix(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension
+        let stem = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
+        return stem.range(of: #"( \(\d+\)| copy( \d+)?)$"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// The sound of a file as the byte ranges `soundHash` covers.
@@ -104,17 +114,19 @@ public enum Parts {
 
     // MARK: Checks
 
-    /// Which parts are extra copies: for each group with the same sound, the first name is
-    /// kept. Returns the extras with the name of the copy kept.
+    /// Which parts are extra copies. In each group with the same sound the copy kept is the
+    /// first in natural order among those without a copy suffix; when every copy has a suffix,
+    /// or none does, it is the first in natural order.
     static func duplicates(_ parts: [Part]) throws -> [(extra: Part, kept: Part)] {
         var bySize: [Int: [Part]] = [:]
         for p in parts { bySize[p.soundBytes, default: []].append(p) }
         var out: [(Part, Part)] = []
         for (_, group) in bySize where group.count > 1 {
-            var firstWith: [String: Part] = [:]
-            for p in group {  // `parts` is in natural order, so the first name is kept
-                let h = try soundHash(p.url)
-                if let kept = firstWith[h] { out.append((p, kept)) } else { firstWith[h] = p }
+            var byHash: [String: [Part]] = [:]
+            for p in group { byHash[try soundHash(p.url), default: []].append(p) }  // natural order is kept
+            for (_, same) in byHash where same.count > 1 {
+                let kept = same.first { !hasCopySuffix($0.name) } ?? same[0]
+                for p in same where p.name != kept.name { out.append((p, kept)) }
             }
         }
         return out.sorted { naturalLess($0.0.name, $1.0.name) }
@@ -162,10 +174,16 @@ public enum Parts {
             let numbers = Set(group.compactMap(\.number.track))
             let total = group.compactMap(\.number.total).max() ?? 0
             let expected = max(numbers.max() ?? 0, total)
-            let gaps = (1...max(expected, 1)).filter { expected > 0 && !numbers.contains($0) }
-            if !numbers.isEmpty, !gaps.isEmpty {
-                let shown = gaps.prefix(10).map(String.init).joined(separator: ", ")
-                notes.append("Track \(gaps.count == 1 ? "number" : "numbers") \(shown)\(gaps.count > 10 ? " and \(gaps.count - 10) more" : "") missing\(label).")
+            // Every number is at most `TrackNumbers.largest`, so counting is cheap; only the first ten are listed.
+            let gapCount = expected - numbers.count
+            if !numbers.isEmpty, gapCount > 0 {
+                var shown: [Int] = []
+                var n = 1
+                while shown.count < 10, n <= expected {
+                    if !numbers.contains(n) { shown.append(n) }
+                    n += 1
+                }
+                notes.append("Track \(gapCount == 1 ? "number" : "numbers") \(shown.map(String.init).joined(separator: ", "))\(gapCount > 10 ? " and \(gapCount - 10) more" : "") missing\(label).")
             } else if total > group.count {
                 notes.append("The tags say \(total) parts\(label) but only \(group.count) \(group.count == 1 ? "file is" : "files are") there.")
             }

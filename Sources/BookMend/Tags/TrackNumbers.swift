@@ -15,6 +15,9 @@ public struct TrackNumber: Equatable, Sendable {
 /// The track and disc numbers a file's tags give: MP4 `trkn` and `disk`, ID3v2.3 and 2.4
 /// `TRCK` and `TPOS` ("3/12").
 public enum TrackNumbers {
+    /// A number above this is taken as unreadable, so a damaged tag cannot ask for a huge range.
+    static let largest = 9999
+
     /// Empty fields for a file with no tags, or tags that cannot be read. Never throws.
     public static func read(_ url: URL) -> TrackNumber {
         guard let f = try? MappedFile(url) else { return TrackNumber() }
@@ -23,6 +26,8 @@ public enum TrackNumbers {
         }
         return (try? mp4(f)) ?? TrackNumber()
     }
+
+    private static func valid(_ n: Int) -> Int? { n > 0 && n <= largest ? n : nil }
 
     // MARK: MP4
 
@@ -39,13 +44,13 @@ public enum TrackNumbers {
             let at = data.body.lowerBound + 8
             let available = data.body.upperBound - at
             guard available >= 4 else { continue }
-            let number = Int(try f.u16(at: at + 2))
-            let total = available >= 6 ? Int(try f.u16(at: at + 4)) : 0
+            let number = valid(Int(try f.u16(at: at + 2)))
+            let total = available >= 6 ? valid(Int(try f.u16(at: at + 4))) : nil
             if item.type == "trkn" {
-                out.track = number == 0 ? nil : number
-                out.total = total == 0 ? nil : total
+                out.track = number
+                out.total = total
             } else {
-                out.disc = number == 0 ? nil : number
+                out.disc = number
             }
         }
         return out
@@ -130,8 +135,8 @@ public enum TrackNumbers {
     private static func parse(_ text: String) -> (Int?, Int?) {
         let parts = text.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
         func number(_ s: Substring?) -> Int? {
-            guard let s, let n = Int(s.trimmingCharacters(in: .whitespaces)), n > 0 else { return nil }
-            return n
+            guard let s, let n = Int(s.trimmingCharacters(in: .whitespaces)) else { return nil }
+            return valid(n)
         }
         return (number(parts.first), parts.count > 1 ? number(parts[1]) : nil)
     }
