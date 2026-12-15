@@ -126,6 +126,67 @@ enum MovieWriter {
         }
     }
 
+    /// Where every chunk of every track starts and how long it is (from `stsc` and `stsz`), in
+    /// track order, and whether the track is the audio.
+    static func chunks(in f: MappedFile, moov: Box) throws -> [(isAudio: Bool, chunks: [(start: Int, length: Int)])] {
+        let audioStart = try MP4Audio.audioTrack(of: moov, in: f)?.trak.start
+        var tracks: [(isAudio: Bool, chunks: [(start: Int, length: Int)])] = []
+        for trak in try Boxes.children(of: moov.body, in: f) where trak.type == "trak" {
+            var out: [(start: Int, length: Int)] = []
+            if let mdia = try Boxes.child("mdia", of: trak, in: f),
+               let minf = try Boxes.child("minf", of: mdia, in: f),
+               let stbl = try Boxes.child("stbl", of: minf, in: f) {
+                let tables = try Boxes.children(of: stbl.body, in: f)
+                var starts: [Int] = []
+                for table in tables where table.type == "stco" || table.type == "co64" {
+                    let wide = table.type == "co64"
+                    guard table.body.count >= 8 else { throw MP4Error.malformed(table.type) }
+                    let n = Int(try f.u32(at: table.body.lowerBound + 4))
+                    guard n <= (table.body.count - 8) / (wide ? 8 : 4) else { throw MP4Error.malformed(table.type) }
+                    for i in 0..<n {
+                        let at = table.body.lowerBound + 8 + i * (wide ? 8 : 4)
+                        starts.append(wide ? Int(clamping: try f.u64(at: at)) : Int(try f.u32(at: at)))
+                    }
+                }
+                let lengths = try chunkLengths(count: starts.count, stsc: tables.first { $0.type == "stsc" },
+                                               stsz: tables.first { $0.type == "stsz" }, in: f)
+                out = zip(starts, lengths).map { (start: $0, length: $1) }
+            }
+            tracks.append((trak.start == audioStart, out))
+        }
+        return tracks
+    }
+
+    private static func chunkLengths(count: Int, stsc: Box?, stsz: Box?, in f: MappedFile) throws -> [Int] {
+        guard let stsc, let stsz, stsc.body.count >= 8, stsz.body.count >= 12 else {
+            return Array(repeating: 0, count: count)
+        }
+        let runs = Int(try f.u32(at: stsc.body.lowerBound + 4))
+        guard runs <= (stsc.body.count - 8) / 12 else { throw MP4Error.malformed("stsc") }
+        var map: [(first: Int, perChunk: Int)] = []
+        for i in 0..<runs {
+            let p = stsc.body.lowerBound + 8 + i * 12
+            map.append((Int(try f.u32(at: p)), Int(try f.u32(at: p + 4))))
+        }
+        let fixed = Int(try f.u32(at: stsz.body.lowerBound + 4))
+        let n = Int(try f.u32(at: stsz.body.lowerBound + 8))
+        guard fixed != 0 || n <= (stsz.body.count - 12) / 4 else { throw MP4Error.malformed("stsz") }
+        var lengths: [Int] = []
+        var sample = 0
+        var run = 0
+        for c in 0..<count {
+            while run + 1 < map.count, map[run + 1].first <= c + 1 { run += 1 }
+            let per = map.isEmpty ? 0 : map[run].perChunk
+            var total = 0
+            for _ in 0..<per where sample < n {
+                total += fixed != 0 ? fixed : Int(try f.u32(at: stsz.body.lowerBound + 12 + sample * 4))
+                sample += 1
+            }
+            lengths.append(total)
+        }
+        return lengths
+    }
+
     // MARK: Writing
 
     private enum Piece {

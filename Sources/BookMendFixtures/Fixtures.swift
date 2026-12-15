@@ -316,3 +316,53 @@ extension Fixtures {
         try d.write(to: url)
     }
 }
+
+extension Fixtures {
+    /// The 4096 distinct bytes `addTextTrack` appends to the sound box for its chunks to point at.
+    public static let textTrackBytes = Data((0..<4096).map { UInt8(truncatingIfNeeded: 0xA0 + $0) })
+
+    /// Adds a second track, with handler "text", whose chunks point at `textTrackBytes`
+    /// (each chunk at one of eight places inside them, 8 bytes apart, one byte per sample). The file must be as `makeAAC` writes
+    /// it: `moov`, then a `free` box with room, then the `mdat` last. Nothing else moves.
+    public static func addTextTrack(_ url: URL) throws {
+        let d = try Data(contentsOf: url)
+        let top = try pieces(d, in: 0..<d.count)
+        guard let mi = top.firstIndex(where: { $0.type == "moov" }), mi + 1 < top.count, top[mi + 1].type == "free",
+              top.last?.type == "mdat", let mdat = top.last else { throw MP4Error.malformed("expected moov, free, mdat") }
+        let moov = top[mi], free = top[mi + 1]
+        guard let first = try pieces(d, in: (moov.start + 8)..<(moov.start + moov.size)).first(where: { $0.type == "trak" })
+        else { throw MP4Error.malformed("trak") }
+        var trak = Data(d[(d.startIndex + first.start)..<(d.startIndex + first.start + first.size)])
+        let t = Piece(type: "trak", start: 0, size: trak.count)
+        guard let tkhd = try child("tkhd", of: t, in: trak), let mdia = try child("mdia", of: t, in: trak),
+              let hdlr = try child("hdlr", of: mdia, in: trak), let minf = try child("minf", of: mdia, in: trak),
+              let stbl = try child("stbl", of: minf, in: trak), let stco = try child("stco", of: stbl, in: trak),
+              trak[trak.startIndex + tkhd.start + 8] == 0 else { throw MP4Error.malformed("trak layout") }
+        put(&trak, 99, at: tkhd.start + 8 + 12, bytes: 4)
+        // One byte per sample, so a chunk is as long as its sample count and stays inside the region.
+        guard let stsz = try child("stsz", of: stbl, in: trak), let stsc = try child("stsc", of: stbl, in: trak)
+        else { throw MP4Error.malformed("stsz") }
+        put(&trak, 1, at: stsz.start + 12, bytes: 4)
+        let longest = (0..<be32(trak, stsc.start + 12)).map { be32(trak, stsc.start + 20 + 12 * $0) }.max() ?? 0
+        guard longest + 56 <= textTrackBytes.count else { throw MP4Error.malformed("chunk too long") }
+        for (i, c) in "text".utf8.enumerated() { trak[trak.startIndex + hdlr.start + 16 + i] = c }
+        let extraStart = d.count
+        for i in 0..<be32(trak, stco.start + 12) {
+            put(&trak, UInt64(extraStart + 8 * (i % 8)), at: stco.start + 16 + 4 * i, bytes: 4)
+        }
+        guard free.size - trak.count >= 8 else { throw MP4Error.malformed("free box too small") }
+
+        var out = Data(d[d.startIndex..<(d.startIndex + moov.start + moov.size)])
+        out.append(trak)
+        put(&out, UInt64(moov.size + trak.count), at: moov.start, bytes: 4)
+        var freeHeader = Data(d[(d.startIndex + free.start)..<(d.startIndex + free.start + 8)])
+        put(&freeHeader, UInt64(free.size - trak.count), at: 0, bytes: 4)
+        out.append(freeHeader)
+        out.append(Data(count: free.size - trak.count - 8))
+        var rest = Data(d[(d.startIndex + mdat.start)...])
+        put(&rest, UInt64(mdat.size + textTrackBytes.count), at: 0, bytes: 4)
+        out.append(rest)
+        out.append(textTrackBytes)
+        try out.write(to: url)
+    }
+}

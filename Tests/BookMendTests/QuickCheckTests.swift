@@ -302,3 +302,83 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
         try MovieWriter.shiftChunkOffsets(in: &moov) { $0 + 0xFFFF_FFFF }
     }
 }
+
+// MARK: One update, and every track
+
+private func chunkBytes(_ url: URL) throws -> [[Data]] {
+    let f = try MappedFile(url)
+    let moov = try MP4Audio(url).moov
+    return try MovieWriter.chunks(in: f, moov: moov).filter { !$0.isAudio }.map { track in
+        try track.chunks.map { try f.bytes($0.start..<($0.start + min(16, $0.length))) }
+    }
+}
+
+@Test func everyTracksChunksStillPointAtTheSameBytes() throws {
+    let url = try aac()
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.addTextTrack(url)
+    try Fixtures.moveIndexToEnd(url)
+    let before = try chunkBytes(url)
+    #expect(before.count == 1 && before[0].count > 3)
+    #expect(before[0].allSatisfy { Fixtures.textTrackBytes.range(of: $0) != nil })
+    let outcome = try Mender.mend(url, only: [.index])
+    #expect(outcome.mended == [.indexAtEnd])
+    #expect(try chunkBytes(url) == before)
+    #expect(try topTypes(url).prefix(2).elementsEqual(["ftyp", "moov"]))
+    try Undo.revert(url, with: try #require(outcome.undo))
+    #expect(try chunkBytes(url) == before)
+}
+
+@Test func aVerifyFailureInASilenceAndIndexCallLeavesNothingChanged() throws {
+    let folder = tempURL("folder")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appendingPathComponent("book.m4a")
+    try Fixtures.makeAAC(at: url, seconds: 30)
+    try Fixtures.corrupt(url, packets: 200..<210)
+    try Fixtures.moveIndexToEnd(url)
+    let before = try Data(contentsOf: url)
+    var runs = 0
+    #expect(throws: SilenceMend.VerifyError.self) {
+        try Mender.mend(url, only: [.silence, .index], dryRun: false, listen: nil, afterChange: { copy in
+            runs += 1
+            let h = try FileHandle(forUpdating: copy)
+            defer { try? h.close() }
+            let table = try MP4Audio(copy).packets
+            try h.seek(toOffset: UInt64(table.offsets[500]))
+            try h.write(contentsOf: Data([0xAA, 0xBB]))
+        })
+    }
+    #expect(runs == 1)
+    #expect(try Data(contentsOf: url) == before)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["book.m4a"])
+}
+
+@Test func silenceAndIndexInOneCallReadTheSilenceAtTheNewOffsets() throws {
+    let url = try aac()
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.corrupt(url, packets: 200..<210)
+    try Fixtures.moveIndexToEnd(url)
+    let outcome = try Mender.mend(url, only: [.silence, .index])
+    #expect(Set(outcome.mended) == [.soundDamaged, .indexAtEnd])
+    let listen = try ListenThrough.findings(for: url)
+    #expect(listen.listened && listen.damagedPackets.isEmpty)
+    #expect(try topTypes(url).prefix(2).elementsEqual(["ftyp", "moov"]))
+}
+
+@Test func aLengthTooLongForTheFileIsRefusedNotThrown() throws {
+    let url = try aac()
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.moveIndexToEnd(url)
+    // A huge movie timescale: 30 s no longer fits the 32 bit duration.
+    let f = try MappedFile(url)
+    let mvhd = try #require(try Boxes.find(["moov", "mvhd"], in: f))
+    let h = try FileHandle(forUpdating: url)
+    try h.seek(toOffset: UInt64(mvhd.body.lowerBound + 12))
+    try h.write(contentsOf: Data([0x0F, 0xFF, 0xFF, 0xFF, 0, 0, 0, 1]))
+    try h.close()
+    let outcome = try Mender.mend(url, only: [.index, .length])
+    #expect(outcome.mended == [.indexAtEnd])
+    #expect(outcome.refused.count == 1 && outcome.refused[0].0 == .wrongLength)
+    #expect(try topTypes(url).prefix(2).elementsEqual(["ftyp", "moov"]))
+}

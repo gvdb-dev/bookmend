@@ -34,15 +34,53 @@ public enum Mender {
         afterChange: ((URL) throws -> Void)?
     ) throws -> MendOutcome {
         var outcome = MendOutcome()
-        if only.contains(.silence) {
-            try SilenceMend.run(url, dryRun: dryRun, listen: listen, afterChange: afterChange, into: &outcome)
+        let silence = only.contains(.silence) ? try SilenceMend.prepare(url, listen: listen, into: &outcome) : nil
+        let wantsMovie = only.contains(.index) || only.contains(.length)
+        let movie = wantsMovie
+            ? try IndexMend.prepare(url, index: only.contains(.index), length: only.contains(.length), into: &outcome)
+            : nil
+        if silence == nil && movie == nil { return outcome }
+        if dryRun {
+            if silence != nil { outcome.mended.append(.soundDamaged) }
+            if let movie { outcome.mended += movie.faults }
+            return outcome
         }
-        if only.contains(.index) || only.contains(.length) {
-            try IndexMend.run(url, index: only.contains(.index), length: only.contains(.length),
-                              dryRun: dryRun, afterChange: afterChange, into: &outcome)
+
+        // Every selected mend goes into one working copy, one check and one undo record.
+        let name = url.lastPathComponent
+        let before = try SafeUpdate.sha256(of: url)
+        let size = try MappedFile(url).count
+        var after = ""
+        var layout: [UndoBox]?
+        var indexRefused = false
+        do {
+            try SafeUpdate.update(url, change: { copy in
+                if let silence { try SilenceMend.apply(silence, to: copy) }
+                if let movie { (layout, indexRefused) = try IndexMend.apply(movie, to: copy, into: &outcome) }
+                if silence == nil && layout == nil { throw NothingChanged() }
+                try afterChange?(copy)
+            }, verify: { copy in
+                if let silence { try SilenceMend.check(copy, plan: silence, originalSize: size, relocated: layout != nil) }
+                if let movie {
+                    try IndexMend.check(copy, plan: movie, indexMoved: movie.fixIndex && !indexRefused,
+                                        source: url, silence: silence)
+                }
+                after = try SafeUpdate.sha256(of: copy)
+            })
+        } catch is NothingChanged {
+            return outcome
         }
+        if silence != nil { outcome.mended.append(.soundDamaged) }
+        if let movie {
+            outcome.mended += movie.faults.filter { !($0 == .indexAtEnd && indexRefused) }
+        }
+        outcome.undo = UndoRecord(
+            fileName: name, sha256Before: before, sha256After: after, originalLayout: layout,
+            soundChanges: silence?.edits.map { SoundChange(offset: $0.offset, original: $0.original) } ?? [])
         return outcome
     }
+
+    private struct NothingChanged: Error {}
 }
 
 /// Replaces damaged sound with silence of exactly the same size, so nothing moves.
@@ -72,10 +110,10 @@ enum SilenceMend {
     private static let lead = 12
     private static let notListened = "the sound could not be listened through"
 
-    static func run(_ url: URL, dryRun: Bool, listen: ListenResult?,
-                    afterChange: ((URL) throws -> Void)?, into outcome: inout MendOutcome) throws {
+    /// Decides what to replace, or refuses. Changes nothing.
+    static func prepare(_ url: URL, listen: ListenResult?, into outcome: inout MendOutcome) throws -> Plan? {
         let ext = url.pathExtension.lowercased()
-        guard ext == "m4b" || ext == "m4a" || ext == "mp3" else { return }
+        guard ext == "m4b" || ext == "m4a" || ext == "mp3" else { return nil }
         let result = try listen ?? ListenThrough.findings(for: url)
         let isMP3 = ext == "mp3"
         let hasDamage = !result.damagedPackets.isEmpty
@@ -84,51 +122,40 @@ enum SilenceMend {
         if isMP3 {
             if hasDamage && !result.listened {
                 outcome.refused.append((.soundDamaged, notListened))
-                return
+                return nil
             }
             plan = try planMP3(url, damaged: result.damagedPackets)
         } else {
-            guard hasDamage else { return }
+            guard hasDamage else { return nil }
             if !result.listened {
                 outcome.refused.append((.soundDamaged, notListened))
-                return
+                return nil
             }
             switch try planMP4(url, damaged: result.damagedPackets) {
             case .refused(let why):
                 outcome.refused.append((.soundDamaged, why))
-                return
+                return nil
             case .plan(let p):
                 plan = p
             }
         }
-        guard let plan, !plan.edits.isEmpty else { return }
+        guard let plan, !plan.edits.isEmpty else { return nil }
         // Silence never changes a size: refuse before anything is written if one would.
         for edit in plan.edits where edit.replacement.count != edit.original.count {
             throw VerifyError("a replacement is not the size of what it replaces")
         }
-        outcome.mended.append(.soundDamaged)
-        if dryRun { return }
+        return plan
+    }
 
-        let name = url.lastPathComponent
-        let before = try SafeUpdate.sha256(of: url)
-        let size = try MappedFile(url).count
-        var after = ""
-        try SafeUpdate.update(url, change: { copy in
-            let handle = try FileHandle(forUpdating: copy)
-            defer { try? handle.close() }
-            for edit in plan.edits {
-                try handle.seek(toOffset: UInt64(edit.offset))
-                try handle.write(contentsOf: edit.replacement)
-            }
-            try handle.close()
-            try afterChange?(copy)
-        }, verify: { copy in
-            try check(copy, plan: plan, originalSize: size)
-            after = try SafeUpdate.sha256(of: copy)
-        })
-        outcome.undo = UndoRecord(
-            fileName: name, sha256Before: before, sha256After: after, originalLayout: nil,
-            soundChanges: plan.edits.map { SoundChange(offset: $0.offset, original: $0.original) })
+    /// Writes the replacements into the working copy, at the offsets of the file before any mend.
+    static func apply(_ plan: Plan, to copy: URL) throws {
+        let handle = try FileHandle(forUpdating: copy)
+        defer { try? handle.close() }
+        for edit in plan.edits {
+            try handle.seek(toOffset: UInt64(edit.offset))
+            try handle.write(contentsOf: edit.replacement)
+        }
+        try handle.close()
     }
 
     // MARK: Planning
@@ -218,26 +245,31 @@ enum SilenceMend {
         init(_ d: String) { description = d }
     }
 
-    static func check(_ copy: URL, plan: Plan, originalSize: Int) throws {
+    /// `relocated` is true when the index was moved in the same update: sizes and times must
+    /// still match, but offsets are the copy's own (the caller checks the bytes at them).
+    static func check(_ copy: URL, plan: Plan, originalSize: Int, relocated: Bool = false) throws {
         let file = try MappedFile(copy)
-        guard file.count == originalSize else { throw VerifyError("the mended copy changed size") }
-        for edit in plan.edits {
-            guard try file.bytes(edit.offset..<(edit.offset + edit.replacement.count)) == edit.replacement else {
-                throw VerifyError("the mended copy does not hold the silence")
+        if !relocated {
+            guard file.count == originalSize else { throw VerifyError("the mended copy changed size") }
+            for edit in plan.edits {
+                guard try file.bytes(edit.offset..<(edit.offset + edit.replacement.count)) == edit.replacement else {
+                    throw VerifyError("the mended copy does not hold the silence")
+                }
             }
         }
         switch plan.layout {
         case let .mp4(offsets, sizes, times, config):
             let table = try MP4Audio(copy).packets
-            guard table.offsets == offsets, table.sizes == sizes, table.times == times else {
+            guard relocated || table.offsets == offsets, table.sizes == sizes, table.times == times else {
                 throw VerifyError("the packets moved")
             }
+            let at = relocated ? table.offsets : offsets
             if plan.replaced.isEmpty { return }
             let ranges = widened(plan.replaced, times: times)
             for range in ranges {
                 let decoder = try PacketDecoder(aac: config)
                 for i in max(0, range.lowerBound - lead)..<range.upperBound where table.descriptionIndices[i] == 1 {
-                    let result = decoder.decode(try file.bytes(offsets[i]..<(offsets[i] + sizes[i])))
+                    let result = decoder.decode(try file.bytes(at[i]..<(at[i] + sizes[i])))
                     if case .damaged = result, i >= range.lowerBound {
                         throw VerifyError("the mended copy still fails to decode at packet \(i)")
                     }
