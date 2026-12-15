@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Darwin
 import Foundation
 import Testing
@@ -20,19 +21,45 @@ private enum Real {
     static var housemaid: URL { folder!.appendingPathComponent("The Housemaid.m4b") }
     static var mp3Book: URL { folder!.appendingPathComponent("Never Split the Difference", isDirectory: true) }
 
-    struct Stamp: Equatable { let size: Int; let modified: Date }
+    struct Stamp: Equatable { let size: Int; let modified: Date; let sha256: String }
+
+    /// The SHA-256 of The Housemaid in the library, which the clone must match.
+    static let housemaidSHA256 = "a3d35ca741ee5a730a6c79988838b75d4a180c7b0bb1f90f22e787716b9c43fd"
+
+    /// SHA-256 in 4 MB pieces, each in its own autorelease pool so the pieces are freed as it goes
+    /// (the footprint measure of the listen must not see the hashing).
+    static func hash(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var more = true
+        while more {
+            try autoreleasepool {
+                let chunk = try handle.read(upToCount: 4 * 1024 * 1024) ?? Data()
+                more = !chunk.isEmpty
+                hasher.update(data: chunk)
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
 
     static func stamp(_ url: URL) throws -> Stamp {
         let a = try FileManager.default.attributesOfItem(atPath: url.path)
-        return Stamp(size: (a[.size] as! NSNumber).intValue, modified: a[.modificationDate] as! Date)
+        return Stamp(size: (a[.size] as! NSNumber).intValue, modified: a[.modificationDate] as! Date,
+                     sha256: try hash(url))
     }
 
-    /// Size and modification date of every file under the folder, taken the first time it is asked.
-    static let before: [String: Stamp] = (try? snapshot()) ?? [:]
+    /// Size, modification date and SHA-256 of every file under the folder, taken once, when the
+    /// first test's `init` asks for it (before any test does work). A failure is kept and thrown.
+    static let before: Result<[String: Stamp], Error> = Result { try snapshot() }
+
+    static func baseline() throws -> [String: Stamp] { try before.get() }
 
     static func snapshot() throws -> [String: Stamp] {
         var out: [String: Stamp] = [:]
-        guard let folder, let walk = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil) else { return out }
+        guard let folder, let walk = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil) else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
         for case let url as URL in walk {
             var isDir: ObjCBool = false
             FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
@@ -42,7 +69,7 @@ private enum Real {
     }
 
     static func sourceIsUnchanged() throws -> Bool {
-        try snapshot() == before
+        try snapshot() == baseline()
     }
 
     static func clock(_ seconds: Double) -> String { Finding.clock(seconds) }
@@ -120,6 +147,12 @@ private enum Real {
 
 @Suite("Real files", .enabled(if: Real.enabled), .serialized)
 struct RealFileTests {
+    /// Runs before each test body: takes the snapshot of the source files before any work.
+    init() throws {
+        let files = try Real.baseline()
+        #expect(files[Real.housemaid.path]?.sha256 == Real.housemaidSHA256)
+    }
+
     @Test func housemaidQuickCheck() throws {
         let url = Real.housemaid
         let faults = try QuickCheck.findings(for: url).map(\.fault)
@@ -134,9 +167,9 @@ struct RealFileTests {
 
     @Test func housemaidListen() throws {
         let url = Real.housemaid
-        _ = Real.before
         let baseline = Real.residentBytes()
         let sampler = Real.MemorySampler(every: 0.25)
+        defer { _ = sampler.stop() }
         let clock = ContinuousClock()
         let start = clock.now
         let result = try ListenThrough.findings(for: url)
@@ -222,7 +255,7 @@ struct RealFileTests {
             }
         }
         print("housemaidMend: \(differing) packets differ from the original")
-        #expect(differing > 0)
+        #expect(differing == mended.count)
 
         // Undo gives back the original.
         try Undo.revert(clone, with: undo)
@@ -232,7 +265,6 @@ struct RealFileTests {
 
     @Test func mp3BookChecks() throws {
         let folder = Real.mp3Book
-        _ = Real.before
         let parts = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension.lowercased() == "mp3" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
