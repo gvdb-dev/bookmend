@@ -43,6 +43,29 @@ public struct Finding: Codable, Equatable, Sendable {
         self.spans = spans
     }
 
+    /// How much is lost, for damaged sound; nil for every other fault.
+    public var severity: Severity? {
+        fault == .soundDamaged && !spans.isEmpty ? Severity.of(spans) : nil
+    }
+
+    // The stable shape: `fault`, `detail`, `spans` and `severity`, each always present.
+    private enum CodingKeys: String, CodingKey { case fault, detail, spans, severity }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fault = try c.decode(Fault.self, forKey: .fault)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        spans = try c.decode([Span].self, forKey: .spans)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(fault, forKey: .fault)
+        try c.encode(detail, forKey: .detail)
+        try c.encode(spans, forKey: .spans)
+        try c.encode(severity, forKey: .severity)
+    }
+
     /// One plain English line for the command line.
     public var sentence: String {
         switch fault {

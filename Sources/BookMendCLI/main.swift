@@ -1,1 +1,3 @@
-print("usage: bookmend <command> <file>...")
+import Foundation
+
+exit(bookmend(arguments: Array(CommandLine.arguments.dropFirst()), console: .standard))

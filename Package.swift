@@ -14,6 +14,6 @@ let package = Package(
         .target(name: "BookMend"),
         .executableTarget(name: "BookMendCLI", dependencies: ["BookMend"]),
         .target(name: "BookMendFixtures", dependencies: ["BookMend"]),
-        .testTarget(name: "BookMendTests", dependencies: ["BookMend", "BookMendFixtures"]),
+        .testTarget(name: "BookMendTests", dependencies: ["BookMend", "BookMendFixtures", "BookMendCLI"]),
     ]
 )
