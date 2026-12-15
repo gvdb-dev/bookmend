@@ -1,0 +1,181 @@
+import Foundation
+import Testing
+@testable import BookMend
+
+private func tempDir() throws -> URL {
+    let d = FileManager.default.temporaryDirectory.appendingPathComponent("bookmend-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+    return d
+}
+
+private func box(_ type: String, _ body: Data) -> Data {
+    var d = Data()
+    let size = UInt32(body.count + 8)
+    for s in [24, 16, 8, 0] { d.append(UInt8((size >> UInt32(s)) & 0xFF)) }
+    d.append(Data(type.utf8))
+    d.append(body)
+    return d
+}
+
+private func sha(_ d: Data, in dir: URL) throws -> String {
+    let u = dir.appendingPathComponent("hash.tmp")
+    try d.write(to: u)
+    return try SafeUpdate.sha256(of: u)
+}
+
+private func hidden(in dir: URL) throws -> [String] {
+    try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix(".bookmend-") }
+}
+
+@Test func failedVerifyLeavesFileAlone() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.m4b")
+    let original = Data((0..<1000).map { UInt8($0 % 251) })
+    try original.write(to: url)
+    struct No: Error {}
+    #expect(throws: No.self) {
+        try SafeUpdate.update(url, change: { try Data([1, 2, 3]).write(to: $0) }, verify: { _ in throw No() })
+    }
+    #expect(try Data(contentsOf: url) == original)
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func updateSwapsInTheChange() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.m4b")
+    try Data([0, 0, 0]).write(to: url)
+    try SafeUpdate.update(url, change: { try Data([9, 9]).write(to: $0) }, verify: { _ in })
+    #expect(try Data(contentsOf: url) == Data([9, 9]))
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func refusesALink() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let real = dir.appendingPathComponent("real.m4b")
+    let link = dir.appendingPathComponent("link.m4b")
+    try Data([1, 2, 3]).write(to: real)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+    #expect(throws: SafeUpdateError.notARegularFile("link.m4b")) {
+        try SafeUpdate.update(link, change: { _ in Issue.record("changed") }, verify: { _ in })
+    }
+    #expect(try Data(contentsOf: real) == Data([1, 2, 3]))
+}
+
+@Test func refusesALockedFile() throws {
+    let dir = try tempDir()
+    let url = dir.appendingPathComponent("a.m4b")
+    try Data([1, 2, 3]).write(to: url)
+    try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: url.path)
+    defer {
+        try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: url.path)
+        try? FileManager.default.removeItem(at: dir)
+    }
+    #expect(throws: SafeUpdateError.locked("a.m4b")) {
+        try SafeUpdate.update(url, change: { _ in Issue.record("changed") }, verify: { _ in })
+    }
+    #expect(try Data(contentsOf: url) == Data([1, 2, 3]))
+}
+
+@Test func revertRestoresBytes() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.mp3")
+    let before = Data((0..<5000).map { UInt8($0 % 241) })
+    try before.write(to: url)
+    let shaBefore = try SafeUpdate.sha256(of: url)
+    try SafeUpdate.update(url, change: { copy in
+        let h = try FileHandle(forUpdating: copy)
+        defer { try? h.close() }
+        try h.seek(toOffset: 100)
+        try h.write(contentsOf: Data([0xAA, 0xBB, 0xCC]))
+    }, verify: { _ in })
+    let shaAfter = try SafeUpdate.sha256(of: url)
+    #expect(shaAfter != shaBefore)
+    let record = UndoRecord(fileName: "a.mp3", sha256Before: shaBefore, sha256After: shaAfter,
+                            soundChanges: [SoundChange(offset: 100, original: before[100..<103])])
+    try Undo.revert(url, with: record)
+    #expect(try SafeUpdate.sha256(of: url) == shaBefore)
+    #expect(try Data(contentsOf: url) == before)
+}
+
+@Test func revertRefusesAChangedFile() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.mp3")
+    let data = Data(repeating: 7, count: 500)
+    try data.write(to: url)
+    let record = UndoRecord(fileName: "a.mp3", sha256Before: "x", sha256After: "y",
+                            soundChanges: [SoundChange(offset: 0, original: Data([1]))])
+    #expect(throws: UndoError.fileChangedSince) { try Undo.revert(url, with: record) }
+    #expect(try Data(contentsOf: url) == data)
+}
+
+@Test func revertThatDoesNotRestoreLeavesTheFile() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("a.mp3")
+    let data = Data(repeating: 7, count: 500)
+    try data.write(to: url)
+    let record = UndoRecord(fileName: "a.mp3", sha256Before: "wrong", sha256After: try SafeUpdate.sha256(of: url),
+                            soundChanges: [SoundChange(offset: 0, original: Data([1]))])
+    #expect(throws: UndoError.didNotRestore) { try Undo.revert(url, with: record) }
+    #expect(try Data(contentsOf: url) == data)
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func revertRebuildsALayout() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let ftyp = box("ftyp", Data("M4B ".utf8) + Data(count: 8))
+    let moov = box("moov", Data((0..<60).map { UInt8($0) }))
+    let free = box("free", Data(count: 40))
+    var mdatBody = Data((0..<200).map { UInt8($0 % 250) })
+    let mdat = box("mdat", mdatBody)
+    let before = ftyp + moov + free + mdat
+    let shaBefore = try sha(before, in: dir)
+
+    // After: moov moved to the end, free 8 bytes smaller, one sound byte changed.
+    let shrunk = box("free", Data(count: 32))
+    mdatBody[50] = 0xEE
+    let after = ftyp + shrunk + box("mdat", mdatBody) + moov
+    let url = dir.appendingPathComponent("a.m4b")
+    try after.write(to: url)
+
+    let soundOffset = ftyp.count + moov.count + free.count + 8 + 50
+    let record = UndoRecord(
+        fileName: "a.m4b", sha256Before: shaBefore, sha256After: try SafeUpdate.sha256(of: url),
+        originalLayout: [UndoBox(type: "ftyp"), UndoBox(type: "moov"), UndoBox(type: "free", stored: free), UndoBox(type: "mdat")],
+        soundChanges: [SoundChange(offset: soundOffset, original: Data([50]))])
+    try Undo.revert(url, with: record)
+    #expect(try Data(contentsOf: url) == before)
+    #expect(try SafeUpdate.sha256(of: url) == shaBefore)
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func revertThrowsWhenACurrentBoxIsMissing() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let data = box("ftyp", Data(count: 8)) + box("mdat", Data(count: 20))
+    let url = dir.appendingPathComponent("a.m4b")
+    try data.write(to: url)
+    let record = UndoRecord(fileName: "a.m4b", sha256Before: "x", sha256After: try SafeUpdate.sha256(of: url),
+                            originalLayout: [UndoBox(type: "ftyp"), UndoBox(type: "moov")])
+    #expect(throws: UndoError.didNotRestore) { try Undo.revert(url, with: record) }
+    #expect(try Data(contentsOf: url) == data)
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func recordRoundTripsThroughJSON() throws {
+    let record = UndoRecord(
+        fileName: "a.m4b", sha256Before: "aa", sha256After: "bb",
+        originalLayout: [UndoBox(type: "ftyp"), UndoBox(type: "free", stored: Data([1, 2, 3]))],
+        soundChanges: [SoundChange(offset: 12, original: Data([4, 5]))])
+    let json = try JSONEncoder().encode(record)
+    #expect(try JSONDecoder().decode(UndoRecord.self, from: json) == record)
+    let mp3 = UndoRecord(fileName: "b.mp3", sha256Before: "c", sha256After: "d")
+    #expect(try JSONDecoder().decode(UndoRecord.self, from: JSONEncoder().encode(mp3)) == mp3)
+    #expect(record.version == 1)
+}
