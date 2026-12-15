@@ -52,7 +52,9 @@ public enum Reencode {
 
     /// Writes the whole sound again as `target` into a hidden file beside `url`, checks it, then
     /// renames the original to `<name>.before-bookmend.<ext>` and puts the new file in its
-    /// place, with the original's permissions and extended attributes. The QuickTime chapter
+    /// place, with the original's permissions and extended attributes. The new file is flushed
+    /// to disk (`F_FULLFSYNC`, or `fsync` where that is not supported) before the rename, and
+    /// the folder after it. The QuickTime chapter
     /// list is written from the chosen list, cleaned; the original `moov/udta` (tags, cover,
     /// Nero list) is carried over byte for byte, except its gapless info, which is the new
     /// file's, and a Nero list that disagreed with the chosen one. Returns the kept original.
@@ -72,7 +74,8 @@ public enum Reencode {
     /// As `reencode`, with the hard link and the final rename given, for tests of a failed swap
     /// only. Each returns 0, or an `errno`.
     static func reencode(_ url: URL, to target: AudioTarget, link: (URL, URL) -> Int32,
-                         rename: (URL, URL) -> Int32) throws -> URL {
+                         rename: (URL, URL) -> Int32, flush: (URL) throws -> Void = SafeUpdate.flush,
+                         flushFolder: (URL) -> Void = SafeUpdate.flushFolder) throws -> URL {
         try checkExtension(url)
         try SafeUpdate.checkReplaceable(url)
         let kept = keptURL(for: url)
@@ -87,21 +90,24 @@ public enum Reencode {
             try finish(temp, userData: plan.userData, ftyp: ftyp)
             try verify(temp, length: length, plan: plan)
             try SafeUpdate.copyAttributes(from: url, to: temp)
-            try swap(url, kept: kept, temp: temp, link: link, rename: rename)
+            // On disk before it takes the original's name, as `SafeUpdate` does.
+            try flush(temp)
+            try swap(url, kept: kept, temp: temp, link: link, rename: rename, flush: flush)
         } catch {
             if !SafeUpdate.discard(temp) { throw SafeUpdateError.cleanupFailed(temp.path, after: "\(error)") }
             throw error
         }
+        flushFolder(url.deletingLastPathComponent())
         return kept
     }
 
     /// The original gets a second name, `kept`, by a hard link (refused if that name is taken),
     /// then the new file is renamed over the original's name: the name always holds a whole
     /// book. Where hard links are not available (exFAT, FAT, some SMB shares) the original is
-    /// copied to `kept` instead, and the copy's SHA-256 checked, before the rename. If anything
-    /// fails, `kept` is removed again. Every failure is `Refused`: nothing has changed.
+    /// copied to `kept` instead, and the copy's SHA-256 checked and the copy flushed, before the
+    /// rename. If anything fails, `kept` is removed again. Every failure is `Refused`: nothing has changed.
     private static func swap(_ url: URL, kept: URL, temp: URL, link: (URL, URL) -> Int32,
-                             rename: (URL, URL) -> Int32) throws {
+                             rename: (URL, URL) -> Int32, flush: (URL) throws -> Void) throws {
         func posix(_ code: Int32) -> POSIXError { POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
         /// Removes `kept`, then refuses with `why`; says where it is if it cannot be removed.
         func undo(_ why: String) -> Refused {
@@ -126,6 +132,8 @@ public enum Reencode {
                 throw undo("the copy of the original could not be checked (\(error))")
             }
             guard same else { throw undo("the copy of the original does not match it") }
+            // The copy is the only original once the rename is made: it is on disk first.
+            do { try flush(kept) } catch { throw undo("the copy of the original could not be flushed (\(error))") }
         }
         let renamed = rename(temp, url)
         if renamed != 0 { throw undo("the new file could not take the original's name (\(posix(renamed)))") }

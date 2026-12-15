@@ -439,3 +439,61 @@ private func bookWithAnOddPart(in dir: URL) throws -> (main: [URL], odd: URL) {
     #expect(outcome.refused.first?.reason == "MP3 books are not re-encoded")
     #expect(try Data(contentsOf: mp3) == before)
 }
+
+// MARK: Durability
+
+/// What a re-encode did to the disk, in order, recorded from its own thread.
+private final class Events: @unchecked Sendable {
+    private let lock = NSLock()
+    private var list: [String] = []
+    func add(_ e: String) { lock.lock(); list.append(e); lock.unlock() }
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return list }
+}
+
+@Test func theNewFileIsFlushedBeforeItTakesTheNameAndTheFolderAfter() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 5, sampleRate: 22050, channels: 1)
+    let target = AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)
+    let events = Events()
+
+    _ = try await offPool {
+        try Reencode.reencode(url, to: target, link: { Darwin.link($0.path, $1.path) == 0 ? 0 : errno },
+                              rename: { from, to in
+                                  events.add("rename \(from.lastPathComponent) \(to.lastPathComponent)")
+                                  return Darwin.rename(from.path, to.path) == 0 ? 0 : errno
+                              },
+                              flush: { events.add("flush \($0.lastPathComponent)"); try SafeUpdate.flush($0) },
+                              flushFolder: { events.add("folder \($0.lastPathComponent)") })
+    }
+
+    let all = events.all
+    #expect(all.count == 3)
+    guard all.count == 3 else { return }
+    let temp = String(all[0].dropFirst("flush ".count))
+    #expect(temp.hasPrefix(".bookmend-") && temp.hasSuffix(".m4b"))
+    #expect(all[1] == "rename \(temp) book.m4b")
+    #expect(all[2] == "folder \(dir.lastPathComponent)")
+    #expect(try isClean(url))
+}
+
+@Test func aNewFileThatCannotBeFlushedLeavesTheOriginal() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 5, sampleRate: 22050, channels: 1)
+    let original = try Data(contentsOf: url)
+    let target = AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)
+
+    await #expect(throws: POSIXError.self) {
+        try await offPool {
+            try Reencode.reencode(url, to: target, link: { Darwin.link($0.path, $1.path) == 0 ? 0 : errno },
+                                  rename: { Darwin.rename($0.path, $1.path) == 0 ? 0 : errno },
+                                  flush: { _ in throw POSIXError(.EIO) }, flushFolder: { _ in })
+        }
+    }
+
+    #expect(try Data(contentsOf: url) == original)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["book.m4b"])
+}
