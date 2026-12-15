@@ -19,6 +19,9 @@ public enum ListenThrough {
     /// Bad packets fewer than this far apart join one span.
     private static let joinDistance = 10
 
+    /// Decodes every packet and reports damage as spans with times. Limit: damage before the
+    /// decoder's first output (the first few AAC packets, under 0.07 s) cannot be told from
+    /// priming, so it is not seen.
     public static func findings(
         for url: URL,
         pace: Pace = .full,

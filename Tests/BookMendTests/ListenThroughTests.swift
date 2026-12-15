@@ -59,9 +59,16 @@ private func fixture(seconds: Double, corrupting ranges: [Range<Int>] = []) thro
     #expect(abs(spans[0].end - mp4.soundDuration) < 0.001)
 }
 
-// Not covered: damage to the very first packets. The decoder gives no output for them
-// either way (priming), and an all-0xFF packet is valid syntax for an empty frame, so a
-// clean start and a damaged start look the same (see the task report).
+@Test func earlyDamageAfterPrimingIsFound() throws {
+    let url = try fixture(seconds: 10, corrupting: [3..<6])
+    defer { try? FileManager.default.removeItem(at: url) }
+    let t = try MP4Audio(url).packets
+    let finding = try #require(try ListenThrough.findings(for: url).findings.first)
+    #expect(finding.spans.count == 1)
+    let span = finding.spans[0]
+    #expect(span.packets.contains(3) && span.packets.contains(5))
+    #expect(abs(span.start - t.times[3]) <= t.packetDuration)
+}
 
 private func writeMP3(_ data: Data) throws -> URL {
     let url = tempURL("listen.mp3")
