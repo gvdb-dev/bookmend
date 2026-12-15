@@ -449,3 +449,39 @@ private func runOffPool(_ args: [String]) async -> (code: Int32, out: String, er
     #expect(try Data(contentsOf: mp3) == before)
     #expect(!FileManager.default.fileExists(atPath: undoURL(mp3).path))
 }
+
+/// A mend that stopped after its undo file was written and before the swap: the original is at
+/// its name, with an undo record whose sha256After matches nothing.
+private func unfinishedMend(in folder: URL) throws -> (url: URL, original: Data) {
+    let url = try damaged(in: folder)
+    let original = try Data(contentsOf: url)
+    #expect(run(["mend", url.path]).code == 0)
+    try original.write(to: url)
+    return (url, original)
+}
+
+@Test func mendRemovesAnUndoFileFromAMendThatNeverFinished() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (url, original) = try unfinishedMend(in: dir)
+
+    let r = run(["mend", url.path])
+    #expect(r.code == 0)
+    #expect(r.lines.contains("\(url.path): removed an undo file from a mend that never finished"))
+    #expect(r.lines.contains { $0.contains("replaced the damaged sound") })
+    #expect(try Data(contentsOf: url) != original)
+    #expect(run(["unmend", url.path]).code == 0)
+    #expect(try Data(contentsOf: url) == original)
+}
+
+@Test func unmendRemovesAnUndoFileFromAMendThatNeverFinished() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (url, original) = try unfinishedMend(in: dir)
+
+    let r = run(["unmend", url.path])
+    #expect(r.code == 0)
+    #expect(r.lines == ["\(url.path): removed an undo file from a mend that never finished"])
+    #expect(!FileManager.default.fileExists(atPath: undoURL(url).path))
+    #expect(try Data(contentsOf: url) == original)
+}

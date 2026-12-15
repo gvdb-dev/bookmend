@@ -386,3 +386,49 @@ private func removeAll(_ url: URL) {
     #expect(try Data(contentsOf: url) == before)
     #expect(try Data(contentsOf: undoFile(url)) == Data("{}".utf8))
 }
+
+/// A file left as a mend that stopped after its undo file was written and before the swap: the
+/// original at its name, and an undo record whose sha256After matches nothing.
+private func unfinishedMend() throws -> (url: URL, original: Data) {
+    let url = try aac(corrupting: [200..<210])
+    let original = try Data(contentsOf: url)
+    _ = try Mender.mend(url, only: [.silence])
+    try original.write(to: url)
+    return (url, original)
+}
+
+@Test func anUndoFileFromAnUnfinishedMendIsRemovedAndTheMendGoesOn() throws {
+    let (url, original) = try unfinishedMend()
+    defer { removeAll(url) }
+    let stale = try Data(contentsOf: undoFile(url))
+
+    // A dry run changes nothing, the undo file included.
+    let dry = try Mender.mend(url, only: [.silence], dryRun: true)
+    #expect(dry.mended == [.soundDamaged])
+    #expect(dry.refused.isEmpty)
+    #expect(dry.removedUnfinishedUndo)
+    #expect(try Data(contentsOf: undoFile(url)) == stale)
+    #expect(try Data(contentsOf: url) == original)
+
+    let outcome = try Mender.mend(url, only: [.silence])
+    #expect(outcome.mended == [.soundDamaged])
+    #expect(outcome.removedUnfinishedUndo)
+    #expect(try clean(url))
+    let record = try JSONDecoder().decode(UndoRecord.self, from: Data(contentsOf: undoFile(url)))
+    #expect(record.sha256After == (try SafeUpdate.sha256(of: url)))
+    try Undo.revert(url, with: record)
+    #expect(try Data(contentsOf: url) == original)
+}
+
+@Test func revertingAnUnfinishedMendSaysSoAndChangesNothing() throws {
+    let (url, original) = try unfinishedMend()
+    defer { removeAll(url) }
+    let record = try JSONDecoder().decode(UndoRecord.self, from: Data(contentsOf: undoFile(url)))
+    #expect(throws: UndoError.mendNeverFinished) { try Undo.revert(url, with: record) }
+    #expect(try Data(contentsOf: url) == original)
+    #expect(try Undo.isUnfinished(undoFile(url), for: url))
+
+    // A mended file, or one changed since, is not an unfinished mend.
+    #expect(try Mender.mend(url, only: [.silence]).mended == [.soundDamaged])
+    #expect(try !Undo.isUnfinished(undoFile(url), for: url))
+}

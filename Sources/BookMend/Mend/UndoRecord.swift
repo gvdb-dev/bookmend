@@ -60,6 +60,9 @@ public enum UndoError: Error, Equatable {
     case notProven
     /// An undo file is already at the name the new one would take.
     case undoFileExists(String)
+    /// The file is as it was before the mend: the mend stopped after its undo file was written
+    /// and before the mended file took the original's place. There is nothing to undo.
+    case mendNeverFinished
 }
 
 public enum Undo {
@@ -68,10 +71,33 @@ public enum Undo {
         url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".bookmend-undo.json")
     }
 
+    /// True when the undo file at `undoFile` is from a mend that never finished: `url` still
+    /// hashes to the record's `sha256Before`. An undo file that cannot be read is not.
+    public static func isUnfinished(_ undoFile: URL, for url: URL) throws -> Bool {
+        var info = stat()
+        guard lstat(undoFile.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              let data = try? Data(contentsOf: undoFile),
+              let record = try? JSONDecoder().decode(UndoRecord.self, from: data),
+              record.sha256Before != record.sha256After else { return false }
+        return try SafeUpdate.sha256(of: url) == record.sha256Before
+    }
+
+    /// Removes an undo file that `isUnfinished` found, and makes the removal durable.
+    public static func removeUnfinished(_ undoFile: URL) throws {
+        guard unlink(undoFile.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        SafeUpdate.flushFolder(undoFile.deletingLastPathComponent())
+    }
+
     /// Puts the file back byte for byte. Refuses unless the file is exactly as the mend left it,
-    /// and leaves it as it was unless the result has the SHA-256 recorded before the mend.
+    /// and leaves it as it was unless the result has the SHA-256 recorded before the mend. A file
+    /// still as it was before the mend throws `mendNeverFinished`, and the undo file is the
+    /// caller's to remove.
     public static func revert(_ url: URL, with record: UndoRecord) throws {
-        guard try SafeUpdate.sha256(of: url) == record.sha256After else { throw UndoError.fileChangedSince }
+        let now = try SafeUpdate.sha256(of: url)
+        guard now == record.sha256After else {
+            let unfinished = now == record.sha256Before && record.sha256Before != record.sha256After
+            throw unfinished ? UndoError.mendNeverFinished : UndoError.fileChangedSince
+        }
         try SafeUpdate.update(url, change: { copy in
             if record.originalLayout != nil {
                 try rebuild(copy, record: record)

@@ -3,6 +3,8 @@ import Foundation
 
 let versionText = "bookmend 0.1.0\n"
 
+let unfinishedMendText = "removed an undo file from a mend that never finished"
+
 let helpText = """
 usage:
   bookmend check  <files or folders>...    quick check (and the parts of a book, for a folder)
@@ -140,6 +142,7 @@ func reason(_ error: Error) -> String {
         case .didNotRestore: return "the file could not be restored exactly, so it was left as it is"
         case .notProven: return "not changed: the undo record could not be shown to give the original back"
         case .undoFileExists(let path): return "not changed: an undo file is already at \(path)"
+        case .mendNeverFinished: return "the mend never finished, so the file is as it was and there is nothing to undo"
         }
     case let e as CocoaError:
         return e.localizedDescription

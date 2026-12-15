@@ -12,6 +12,9 @@ public struct MendOutcome: Sendable {
     public var kept: URL?
     /// Where `undo` was written, before the mended file took the original's place.
     public var undoFile: URL?
+    /// True when an undo file from a mend that never finished was found and removed (with
+    /// `dryRun`, found and left): the file was still as it was before that mend.
+    public var removedUnfinishedUndo = false
 
     public init(mended: [Fault] = [], refused: [(Fault, String)] = [], undo: UndoRecord? = nil, kept: URL? = nil,
                 undoFile: URL? = nil) {
@@ -28,7 +31,8 @@ public enum Mender {
     /// The undo record is written to `undoFile` (by default `Undo.fileURL(for: url)`), and
     /// flushed, before the mended file takes the original's place, and only once it has been
     /// shown to give the original back from the mended copy. While an undo file is at that name,
-    /// a mend that would change the file is refused.
+    /// a mend that would change the file is refused, unless it is from a mend that never
+    /// finished (the file is still as it was before it): that one is removed, and the mend goes on.
     ///
     /// With `.reencode` in `only`, this blocks for the whole re-encode, as `Reencode.reencode`
     /// does: call it from a plain thread, not from an actor or the cooperative pool.
@@ -51,6 +55,13 @@ public enum Mender {
         afterChange: ((URL) throws -> Void)?, swap: ((URL, URL) -> Int32)? = nil
     ) throws -> MendOutcome {
         var outcome = MendOutcome()
+        let undoFile = undoFile ?? Undo.fileURL(for: url)
+        // An undo file from a mend that stopped before the swap describes a change never made.
+        let unfinished = try Undo.isUnfinished(undoFile, for: url)
+        if unfinished {
+            if !dryRun { try Undo.removeUnfinished(undoFile) }
+            outcome.removedUnfinishedUndo = true
+        }
         if only.contains(.reencode), try reencodeMixed(url, dryRun: dryRun, into: &outcome) { return outcome }
         let silence = only.contains(.silence) ? try SilenceMend.prepare(url, listen: listen, into: &outcome) : nil
         let wantsMovie = only.contains(.index) || only.contains(.length)
@@ -59,9 +70,8 @@ public enum Mender {
             : nil
         let chapters = only.contains(.chapters) ? try ChapterMend.prepare(url, into: &outcome) : nil
         if silence == nil && movie == nil && chapters == nil { return outcome }
-        let undoFile = undoFile ?? Undo.fileURL(for: url)
         var exists = stat()
-        if lstat(undoFile.path, &exists) == 0 {
+        if !unfinished, lstat(undoFile.path, &exists) == 0 {
             var planned: [Fault] = silence != nil ? [.soundDamaged] : []
             planned += (movie?.faults ?? []) + (chapters?.faults ?? [])
             outcome.refused += planned.map { ($0, earlierUndo) }

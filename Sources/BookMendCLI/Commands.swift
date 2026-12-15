@@ -183,7 +183,7 @@ final class Runner {
 
         do {
             let undoFile = undoFileURL(for: item.url)
-            if FileManager.default.fileExists(atPath: undoFile.path) {
+            if FileManager.default.fileExists(atPath: undoFile.path), try !Undo.isUnfinished(undoFile, for: item.url) {
                 // An earlier mend is still undoable: only refuse when this one would change the file.
                 let probe = try Mender.mend(item.url, only: fileMends, dryRun: true, listen: heard)
                 guard probe.mended.first != nil || probe.refused.first != nil else { return }
@@ -196,6 +196,9 @@ final class Runner {
             let outcome = try Mender.mend(item.url, only: fileMends, dryRun: options.dryRun, listen: heard, undoFile: undoFile)
             result.mended = outcome.mended
             result.refused = outcome.refused.map { Refusal(fault: $0.0, reason: $0.1) }
+            if outcome.removedUnfinishedUndo {
+                say("\(name): \(options.dryRun ? "would remove an undo file from a mend that never finished" : unfinishedMendText)")
+            }
             for fault in outcome.mended { say("\(name): \(mendedText(fault, dryRun: options.dryRun))") }
             for (fault, why) in outcome.refused { say("\(name): not mended: \(label(fault)): \(why)") }
             if options.dryRun {
@@ -372,6 +375,10 @@ final class Runner {
             try fm.removeItem(at: undoFile)
             say("\(name): put back as it was before the mend")
             unmendReports.append(UnmendReport(file: name, unmended: true, note: nil))
+        } catch UndoError.mendNeverFinished {
+            do { try Undo.removeUnfinished(undoFile) } catch { return refuse(reason(error)) }
+            say("\(name): \(unfinishedMendText)")
+            unmendReports.append(UnmendReport(file: name, unmended: false, note: unfinishedMendText))
         } catch UndoError.fileChangedSince {
             refuse("the file has changed since it was mended, so it was left as it is")
         } catch UndoError.didNotRestore {
