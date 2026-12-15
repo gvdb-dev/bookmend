@@ -7,22 +7,22 @@ extension Fixtures {
     /// The timescale of the chapter tracks these fixtures write.
     public static let chapterTimescale = 1000
 
-    private static func box(_ type: String, _ body: Data) -> Data {
+    static func box(_ type: String, _ body: Data) -> Data {
         var out = Data(u32(8 + body.count))
         out.append(contentsOf: Array(type.utf8))
         out.append(body)
         return out
     }
 
-    private static func fullBox(_ type: String, flags: Int = 0, _ body: Data) -> Data {
+    static func fullBox(_ type: String, flags: Int = 0, _ body: Data) -> Data {
         box(type, Data(u32(flags & 0xFF_FFFF)) + body)
     }
 
-    private static func u32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8((v >> (24 - 8 * $0)) & 0xFF) } }
-    private static func u16(_ v: Int) -> [UInt8] { [UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)] }
+    static func u32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8((v >> (24 - 8 * $0)) & 0xFF) } }
+    static func u16(_ v: Int) -> [UInt8] { [UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)] }
 
     /// The file's whole `moov`, and where it was.
-    private static func movie(_ url: URL) throws -> Data {
+    static func movie(_ url: URL) throws -> Data {
         let d = try Data(contentsOf: url)
         guard let moov = try pieces(d, in: 0..<d.count).first(where: { $0.type == "moov" }) else {
             throw MP4Error.malformed("moov")
@@ -31,7 +31,7 @@ extension Fixtures {
     }
 
     /// Inserts or replaces bytes in `moov`, growing each parent's 32-bit size. Applied last first.
-    private static func edit(_ moov: inout Data, _ edits: [(range: Range<Int>, bytes: Data, parents: [Piece])]) {
+    static func edit(_ moov: inout Data, _ edits: [(range: Range<Int>, bytes: Data, parents: [Piece])]) {
         for e in edits.sorted(by: { $0.range.lowerBound > $1.range.lowerBound }) {
             for p in e.parents { put(&moov, UInt64(be32(moov, p.start) + e.bytes.count - e.range.count), at: p.start, bytes: 4) }
             moov.replaceSubrange(e.range, with: e.bytes)

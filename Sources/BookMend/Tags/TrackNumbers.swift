@@ -1,0 +1,138 @@
+import Foundation
+
+public struct TrackNumber: Equatable, Sendable {
+    public var track: Int?
+    public var total: Int?
+    public var disc: Int?
+
+    public init(track: Int? = nil, total: Int? = nil, disc: Int? = nil) {
+        self.track = track
+        self.total = total
+        self.disc = disc
+    }
+}
+
+/// The track and disc numbers a file's tags give: MP4 `trkn` and `disk`, ID3v2.3 and 2.4
+/// `TRCK` and `TPOS` ("3/12").
+public enum TrackNumbers {
+    /// Empty fields for a file with no tags, or tags that cannot be read. Never throws.
+    public static func read(_ url: URL) -> TrackNumber {
+        guard let f = try? MappedFile(url) else { return TrackNumber() }
+        if (try? f.u32(at: 0)).map({ $0 >> 8 == 0x49_4433 }) == true {
+            return (try? id3(f)) ?? TrackNumber()
+        }
+        return (try? mp4(f)) ?? TrackNumber()
+    }
+
+    // MARK: MP4
+
+    private static func mp4(_ f: MappedFile) throws -> TrackNumber {
+        guard f.count >= 8, try f.u32(at: 4) == 0x6674_7970 else { return TrackNumber() }
+        guard let udta = try Boxes.find(["moov", "udta"], in: f),
+              let meta = try Boxes.child("meta", of: udta, in: f), meta.body.count >= 4 else { return TrackNumber() }
+        let inside = (meta.body.lowerBound + 4)..<meta.body.upperBound
+        guard let ilst = try Boxes.children(of: inside, in: f).first(where: { $0.type == "ilst" }) else { return TrackNumber() }
+        var out = TrackNumber()
+        for item in try Boxes.children(of: ilst.body, in: f) where item.type == "trkn" || item.type == "disk" {
+            guard let data = try Boxes.child("data", of: item, in: f), data.body.count >= 8 else { continue }
+            // Version and flags, a locale, then 16-bit values: reserved, number, total.
+            let at = data.body.lowerBound + 8
+            let available = data.body.upperBound - at
+            guard available >= 4 else { continue }
+            let number = Int(try f.u16(at: at + 2))
+            let total = available >= 6 ? Int(try f.u16(at: at + 4)) : 0
+            if item.type == "trkn" {
+                out.track = number == 0 ? nil : number
+                out.total = total == 0 ? nil : total
+            } else {
+                out.disc = number == 0 ? nil : number
+            }
+        }
+        return out
+    }
+
+    // MARK: ID3v2
+
+    private static func id3(_ f: MappedFile) throws -> TrackNumber {
+        guard f.count >= 10 else { return TrackNumber() }
+        let version = Int(try f.u8(at: 3))
+        guard version == 3 || version == 4 else { return TrackNumber() }
+        let flags = try f.u8(at: 5)
+        var size = 0
+        for i in 6..<10 {
+            let b = Int(try f.u8(at: i))
+            guard b < 0x80 else { return TrackNumber() }
+            size = size << 7 | b
+        }
+        let end = min(10 + size, f.count)
+        var tag = try f.bytes(10..<end)
+        if flags & 0x80 != 0 && version == 3 { tag = removeUnsynchronisation(tag) }
+        var pos = 0
+        if flags & 0x40 != 0 {
+            // An extended header: its size is syncsafe and counts itself in 2.4, plain and
+            // without itself in 2.3.
+            guard tag.count >= 4 else { return TrackNumber() }
+            let b = tag.prefix(4).map { Int($0) }
+            pos = version == 4 ? (b[0] << 21 | b[1] << 14 | b[2] << 7 | b[3]) : (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) + 4
+        }
+        var out = TrackNumber()
+        while pos >= 0, tag.count - pos >= 10 {
+            let base = tag.startIndex + pos
+            let idBytes = tag[base..<base + 4]
+            guard idBytes.first != 0, idBytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7f }) else { break }
+            let id = String(decoding: idBytes, as: UTF8.self)
+            let s = tag[(base + 4)..<(base + 8)].map { Int($0) }
+            let frameSize = version == 4 ? (s[0] << 21 | s[1] << 14 | s[2] << 7 | s[3]) : (s[0] << 24 | s[1] << 16 | s[2] << 8 | s[3])
+            let start = pos + 10
+            guard frameSize >= 0, frameSize <= tag.count - start else { break }
+            if id == "TRCK" || id == "TPOS", frameSize >= 1 {
+                let text = decodeText(tag[(tag.startIndex + start)..<(tag.startIndex + start + frameSize)])
+                let (number, total) = parse(text)
+                if id == "TRCK" {
+                    out.track = number
+                    out.total = total
+                } else {
+                    out.disc = number
+                }
+            }
+            pos = start + frameSize
+        }
+        return out
+    }
+
+    private static func removeUnsynchronisation(_ d: Data) -> Data {
+        var out = Data()
+        out.reserveCapacity(d.count)
+        var previousFF = false
+        for b in d {
+            if previousFF && b == 0 { previousFF = false; continue }
+            out.append(b)
+            previousFF = b == 0xFF
+        }
+        return out
+    }
+
+    /// A text frame's body: an encoding byte, then the text.
+    private static func decodeText(_ body: Data) -> String {
+        guard let encoding = body.first else { return "" }
+        let text = body.dropFirst()
+        let string: String?
+        switch encoding {
+        case 1: string = String(data: text, encoding: .utf16)
+        case 2: string = String(data: text, encoding: .utf16BigEndian)
+        case 3: string = String(data: text, encoding: .utf8)
+        default: string = String(data: text, encoding: .isoLatin1)
+        }
+        return (string ?? "").replacingOccurrences(of: "\0", with: "").trimmingCharacters(in: .whitespaces)
+    }
+
+    /// "3/12" is 3 of 12; "3" is 3; anything else is nothing.
+    private static func parse(_ text: String) -> (Int?, Int?) {
+        let parts = text.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        func number(_ s: Substring?) -> Int? {
+            guard let s, let n = Int(s.trimmingCharacters(in: .whitespaces)), n > 0 else { return nil }
+            return n
+        }
+        return (number(parts.first), parts.count > 1 ? number(parts[1]) : nil)
+    }
+}
