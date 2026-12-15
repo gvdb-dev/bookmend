@@ -54,10 +54,10 @@ public enum Reencode {
     /// renames the original to `<name>.before-bookmend.<ext>` and puts the new file in its
     /// place, with the original's permissions and extended attributes. The new file is flushed
     /// to disk (`F_FULLFSYNC`, or `fsync` where that is not supported) before the rename, and
-    /// the folder after it. The QuickTime chapter
-    /// list is written from the chosen list, cleaned; the original `moov/udta` (tags, cover,
-    /// Nero list) is carried over byte for byte, except its gapless info, which is the new
-    /// file's, and a Nero list that disagreed with the chosen one. Returns the kept original.
+    /// the folder after it. The QuickTime chapter list is written from the chosen list, cleaned;
+    /// the original `moov/udta` (tags, cover, Nero list) is carried over byte for byte, except
+    /// its gapless info, which is the new file's, and a Nero list that disagreed with the chosen
+    /// one. Returns the kept original.
     ///
     /// Throws `Refused` when it will not or cannot be done, `SafeUpdateError` for a link,
     /// folder or locked file. On any failure the original is left untouched.
@@ -105,7 +105,8 @@ public enum Reencode {
     /// then the new file is renamed over the original's name: the name always holds a whole
     /// book. Where hard links are not available (exFAT, FAT, some SMB shares) the original is
     /// copied to `kept` instead, and the copy's SHA-256 checked and the copy flushed, before the
-    /// rename. If anything fails, `kept` is removed again. Every failure is `Refused`: nothing has changed.
+    /// rename. If anything fails, `kept` is removed again. Every failure is `Refused`: nothing
+    /// has changed.
     private static func swap(_ url: URL, kept: URL, temp: URL, link: (URL, URL) -> Int32,
                              rename: (URL, URL) -> Int32, flush: (URL) throws -> Void) throws {
         func posix(_ code: Int32) -> POSIXError { POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
