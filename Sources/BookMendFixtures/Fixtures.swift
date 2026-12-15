@@ -81,10 +81,11 @@ extension Fixtures {
 }
 
 extension Fixtures {
-    /// Adds a second, identical `stsd` sample entry to an AVAudioFile-written M4A. The entry
-    /// is copied and appended, the count is bumped, the sizes of stsd and its parents grow,
-    /// and the `free` box after `moov` shrinks by the same amount, so no chunk offset moves.
-    public static func addSecondSampleEntry(_ url: URL) throws {
+    /// Inserts `bytes` at `at` (an absolute offset inside the last box of `path`), grows that
+    /// box and its parents, and shrinks the `free` box after `moov` by the same amount, so no
+    /// chunk offset moves. `edit` runs first, on the original layout, and gets each box start.
+    private static func insertInMoov(_ url: URL, path: [String], at offset: (Data, [Int]) throws -> Int,
+                                     bytes: (Data, [Int]) throws -> Data, edit: (inout Data, [Int]) throws -> Void = { _, _ in }) throws {
         var data = try Data(contentsOf: url)
         func u32(_ at: Int) -> Int {
             Int(data[at]) << 24 | Int(data[at + 1]) << 16 | Int(data[at + 2]) << 8 | Int(data[at + 3])
@@ -104,26 +105,78 @@ extension Fixtures {
         }
         var parents: [Int] = []
         var range = 0..<data.count
-        for name in ["moov", "trak", "mdia", "minf", "stbl", "stsd"] {
+        for name in path {
             let b = try find(name, in: range)
             parents.append(b.start)
             range = (b.start + 8)..<(b.start + b.size)
         }
         let moov = (start: parents[0], size: u32(parents[0]))
-        let stsd = parents[5]
-        let entryStart = stsd + 16
-        let entrySize = u32(entryStart)
-        let entry = Data(data[entryStart..<entryStart + entrySize])
         let free = try find("free", in: (moov.start + moov.size)..<data.count)
-        guard free.start == moov.start + moov.size, free.size >= 8 + entrySize else {
+        let insertAt = try offset(data, parents)
+        let extra = try bytes(data, parents)
+        guard free.start == moov.start + moov.size, free.size >= 8 + extra.count else {
             throw MP4Error.malformed("fixture: no room in free")
         }
-        put(u32(stsd + 12) + 1, at: stsd + 12)
-        for p in parents { put(u32(p) + entrySize, at: p) }
-        data.insert(contentsOf: entry, at: entryStart + entrySize)
-        let freeStart = free.start + entrySize
-        put(free.size - entrySize, at: freeStart)
-        data.removeSubrange((freeStart + free.size - entrySize)..<(freeStart + free.size))
+        try edit(&data, parents)
+        for p in parents { put(u32(p) + extra.count, at: p) }
+        data.insert(contentsOf: extra, at: insertAt)
+        let freeStart = free.start + extra.count
+        put(free.size - extra.count, at: freeStart)
+        data.removeSubrange((freeStart + free.size - extra.count)..<(freeStart + free.size))
         try data.write(to: url)
+    }
+
+    private static func be32(_ d: Data, _ at: Int) -> Int {
+        Int(d[at]) << 24 | Int(d[at + 1]) << 16 | Int(d[at + 2]) << 8 | Int(d[at + 3])
+    }
+
+    private static func bytes32(_ v: Int) -> [UInt8] {
+        (0..<4).map { UInt8((v >> (24 - 8 * $0)) & 0xFF) }
+    }
+
+    /// Adds a second, identical `stsd` sample entry to an AVAudioFile-written M4A. The entry
+    /// is copied and appended, the count is bumped, the sizes of stsd and its parents grow,
+    /// and the `free` box after `moov` shrinks by the same amount, so no chunk offset moves.
+    public static func addSecondSampleEntry(_ url: URL) throws {
+        let path = ["moov", "trak", "mdia", "minf", "stbl", "stsd"]
+        try insertInMoov(url, path: path,
+                         at: { d, p in p[5] + 16 + be32(d, p[5] + 16) },
+                         bytes: { d, p in Data(d[(p[5] + 16)..<(p[5] + 16 + be32(d, p[5] + 16))]) },
+                         edit: { d, p in
+                             let n = be32(d, p[5] + 12) + 1
+                             d.replaceSubrange((p[5] + 12)..<(p[5] + 16), with: bytes32(n))
+                         })
+    }
+
+    /// Makes every chunk from `chunk` (1-based) on use sample description 2, by editing
+    /// `stsc`: a new run starting at that chunk is added, and later runs switch to index 2.
+    /// Needs a second sample entry (see `addSecondSampleEntry`) to be a sensible file.
+    public static func useSecondDescription(from chunk: Int, _ url: URL) throws {
+        let path = ["moov", "trak", "mdia", "minf", "stbl", "stsc"]
+        try insertInMoov(url, path: path,
+                         at: { d, p in
+                             // Keep the runs in order: before the first run that starts after `chunk`.
+                             let n = be32(d, p[5] + 12)
+                             var index = n
+                             for i in 0..<n where be32(d, p[5] + 16 + 12 * i) > chunk { index = i; break }
+                             return p[5] + 16 + 12 * index
+                         },
+                         bytes: { d, p in
+                             let n = be32(d, p[5] + 12)
+                             var perChunk = 0
+                             for i in 0..<n {
+                                 let e = p[5] + 16 + 12 * i
+                                 if be32(d, e) <= chunk { perChunk = be32(d, e + 4) }
+                             }
+                             return Data(bytes32(chunk) + bytes32(perChunk) + bytes32(2))
+                         },
+                         edit: { d, p in
+                             let n = be32(d, p[5] + 12)
+                             for i in 0..<n {
+                                 let e = p[5] + 16 + 12 * i
+                                 if be32(d, e) > chunk { d.replaceSubrange((e + 8)..<(e + 12), with: bytes32(2)) }
+                             }
+                             d.replaceSubrange((p[5] + 12)..<(p[5] + 16), with: bytes32(n + 1))
+                         })
     }
 }

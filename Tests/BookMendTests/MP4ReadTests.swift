@@ -190,3 +190,19 @@ private func patched(_ path: [String], _ edit: (inout Data, Box, MappedFile) thr
     #expect(moved.indexAtEnd)
     #expect(moved.packets.sizes == mp4.packets.sizes)
 }
+
+@Test func readsTheSampleDescriptionIndexColumn() throws {
+    let url = tempURL("desc.m4a")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.makeAAC(at: url, seconds: 30)
+    let before = try MP4Audio(url).packets
+    #expect(before.descriptionIndices.count == before.sizes.count)
+    #expect(Set(before.descriptionIndices) == [1])
+    try Fixtures.addSecondSampleEntry(url)
+    try Fixtures.useSecondDescription(from: 3, url)
+    let after = try MP4Audio(url).packets
+    #expect(after.sizes == before.sizes && after.offsets == before.offsets)
+    #expect(after.descriptionIndices.first == 1)
+    #expect(after.descriptionIndices.last == 2)
+    #expect(Set(after.descriptionIndices) == [1, 2])
+}

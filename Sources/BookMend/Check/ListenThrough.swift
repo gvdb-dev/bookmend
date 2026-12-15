@@ -6,10 +6,13 @@ public enum Pace: Sendable {
     case gentle(burst: Duration, pause: Duration)
 }
 
-public struct ListenResult {
+public struct ListenResult: Sendable, Equatable {
     public var findings: [Finding]
     /// False when the listen was cancelled before the end.
     public var completed: Bool
+    /// False whenever the sound was not decoded through: cancelled, or not handled.
+    /// "Completed with no findings" means clean only when this is true.
+    public var listened: Bool
     /// Packet indices for MP4, frame indices (into `MP3Audio.frames`) for MP3.
     public var damagedPackets: [Int]
 }
@@ -49,11 +52,13 @@ public enum ListenThrough {
         guard let config = mp4.config, config.channels <= 2,
               let decoder = try? PacketDecoder(aac: config) else {
             findings.append(Finding(fault: .notHandled, detail: "The sound is not AAC with one or two channels.", spans: []))
-            return ListenResult(findings: findings, completed: true, damagedPackets: [])
+            return ListenResult(findings: findings, completed: true, listened: false, damagedPackets: [])
         }
         let file = try MappedFile(url)
         let table = mp4.packets
         let (bad, completed) = try run(count: table.sizes.count, pace: pace, progress: progress, isCancelled: isCancelled) { i in
+            // Packets of other sample descriptions need another decoder; they are left out.
+            if table.descriptionIndices[i] != 1 { return false }
             let packet = try file.bytes(table.offsets[i]..<(table.offsets[i] + table.sizes[i]))
             if case .damaged = decoder.decode(packet) { return true }
             return false
@@ -62,7 +67,7 @@ public enum ListenThrough {
             Span(start: table.times[$0.lowerBound], end: table.times[$0.upperBound - 1] + table.packetDuration, packets: $0)
         }
         if !spans.isEmpty { findings.append(Finding(fault: .soundDamaged, detail: nil, spans: spans)) }
-        return ListenResult(findings: findings, completed: completed, damagedPackets: bad)
+        return ListenResult(findings: findings, completed: completed, listened: completed, damagedPackets: bad)
     }
 
     private static func listenMP3(
@@ -85,7 +90,7 @@ public enum ListenThrough {
                  end: frames[$0.upperBound - 1].time + duration(frames[$0.upperBound - 1]), packets: $0)
         }
         let findings = spans.isEmpty ? [] : [Finding(fault: .soundDamaged, detail: nil, spans: spans)]
-        return ListenResult(findings: findings, completed: completed, damagedPackets: bad)
+        return ListenResult(findings: findings, completed: completed, listened: completed, damagedPackets: bad)
     }
 
     /// Visits indices in order, honouring cancel, pace and progress. `isBad` returns true for damage.

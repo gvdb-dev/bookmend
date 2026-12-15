@@ -66,7 +66,8 @@ private func fixture(seconds: Double, corrupting ranges: [Range<Int>] = []) thro
     let finding = try #require(try ListenThrough.findings(for: url).findings.first)
     #expect(finding.spans.count == 1)
     let span = finding.spans[0]
-    #expect(span.packets.contains(3) && span.packets.contains(5))
+    #expect(span.packets.lowerBound == 3)
+    #expect(span.packets.contains(5))
     #expect(abs(span.start - t.times[3]) <= t.packetDuration)
 }
 
@@ -113,12 +114,45 @@ private func writeMP3(_ data: Data) throws -> URL {
     #expect(result.completed)
 }
 
+@Test func switchedDescriptionPacketsAreNotDamage() throws {
+    let url = try fixture(seconds: 30)
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.addSecondSampleEntry(url)
+    let chunks = try MP4Audio(url).packets.descriptionIndices.count
+    #expect(chunks > 0)
+    // Switch the later chunks (from chunk 3) to description 2.
+    try Fixtures.useSecondDescription(from: 3, url)
+    let indices = try MP4Audio(url).packets.descriptionIndices
+    #expect(indices.first == 1 && indices.last == 2)
+    let result = try ListenThrough.findings(for: url)
+    #expect(result.findings.map(\.fault) == [.mixedFormats])
+    #expect(result.damagedPackets.isEmpty)
+    #expect(result.listened)
+}
+
+@Test func unhandledSoundIsNotListenedTo() throws {
+    let url = tempURL("three.m4a")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.makeAAC(at: url, seconds: 2)
+    // Make the AudioSpecificConfig (12 10: AAC-LC, 44.1 kHz, 2 channels) say 3 channels.
+    var data = try Data(contentsOf: url)
+    let asc = try #require(data.range(of: Data([0x12, 0x10])))
+    data[asc.lowerBound + 1] = 0x18
+    try data.write(to: url)
+    #expect(try MP4Audio(url).config?.channels == 3)
+    let result = try ListenThrough.findings(for: url)
+    #expect(result.completed)
+    #expect(!result.listened)
+    #expect(result.findings.map(\.fault) == [.notHandled])
+}
+
 @Test func cancelStopsAndSaysSo() throws {
     let url = try fixture(seconds: 10)
     defer { try? FileManager.default.removeItem(at: url) }
     var checks = 0
     let result = try ListenThrough.findings(for: url, isCancelled: { checks += 1; return checks > 20 })
     #expect(!result.completed)
+    #expect(!result.listened)
 }
 
 @Test func progressIsBoundedAndEndsAtOne() throws {

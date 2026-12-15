@@ -13,6 +13,9 @@ public struct PacketTable {
     /// Seconds, start of each packet.
     public let times: [Double]
     public let packetDuration: Double
+    /// The sample description of each packet, as in `stsc` (1-based; values above 65535 are
+    /// held as 65535). Compact, since a book has over a million packets.
+    public let descriptionIndices: [UInt16]
 }
 
 public struct MP4Audio {
@@ -127,10 +130,10 @@ public struct MP4Audio {
         guard stsc.body.count >= 8 else { throw MP4Error.malformed(sp + "stsc") }
         let scCount = Int(try f.u32(at: stsc.body.lowerBound + 4))
         guard scCount <= (stsc.body.count - 8) / 12 else { throw MP4Error.malformed(sp + "stsc") }
-        var map: [(first: Int, perChunk: Int)] = []
+        var map: [(first: Int, perChunk: Int, description: UInt16)] = []
         for i in 0..<scCount {
             let p = stsc.body.lowerBound + 8 + i * 12
-            map.append((Int(try f.u32(at: p)), Int(try f.u32(at: p + 4))))
+            map.append((Int(try f.u32(at: p)), Int(try f.u32(at: p + 4)), UInt16(min(try f.u32(at: p + 8), 65535))))
         }
 
         // stco / co64
@@ -158,6 +161,8 @@ public struct MP4Audio {
         // Offsets: walk chunks, using the stsc run in force for each.
         var offsets: [Int] = []
         offsets.reserveCapacity(n)
+        var descriptionIndices: [UInt16] = []
+        descriptionIndices.reserveCapacity(n)
         var sample = 0
         var run = 0
         for (ci, chunkStart) in chunkOffsets.enumerated() {
@@ -169,6 +174,7 @@ public struct MP4Audio {
             for _ in 0..<map[run].perChunk {
                 guard sample < n else { throw MP4Error.malformed(sp + "stsc") }
                 offsets.append(off)
+                descriptionIndices.append(map[run].description)
                 let (next, o) = off.addingReportingOverflow(sizes[sample])
                 guard !o else { throw MP4Error.malformed(sp + "stco") }
                 off = next
@@ -191,7 +197,8 @@ public struct MP4Audio {
             }
         }
         packets = PacketTable(offsets: offsets, sizes: sizes, times: times,
-                              packetDuration: Double(runs.first?.delta ?? 0) / Double(ts))
+                              packetDuration: Double(runs.first?.delta ?? 0) / Double(ts),
+                              descriptionIndices: descriptionIndices)
     }
 
     private static func timescaleAndDuration(_ b: Box, in f: MappedFile, path: String) throws -> (Int, UInt64) {
