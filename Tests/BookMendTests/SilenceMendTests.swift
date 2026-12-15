@@ -112,25 +112,59 @@ private func clean(_ url: URL) throws -> Bool {
     #expect(try Data(contentsOf: url) == before)
 }
 
-@Test func mp3JunkIsZeroed() throws {
-    let url = try mp3(junkAfter: [40: 300])
+/// A Lyrics3 v2 block, as some taggers put after the last frame (before an ID3v1 tag, if any).
+private func lyrics3(_ text: String) -> Data {
+    let fields = Data("IND00002".utf8) + Data("10".utf8) + Data("LYR".utf8)
+        + Data(String(format: "%05d", text.utf8.count).utf8) + Data(text.utf8)
+    let body = Data("LYRICSBEGIN".utf8) + fields
+    return body + Data(String(format: "%06d", body.count).utf8) + Data("LYRICS200".utf8)
+}
+
+@Test func aCleanMP3WithALyrics3BlockIsLeftAlone() throws {
+    let url = tempURL("lyrics.mp3")
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
-    let junk = try #require(try MP3Audio(url).junk.first)
-    var data = try Data(contentsOf: url)
-    data.replaceSubrange(junk, with: Data(repeating: 0x55, count: junk.count))
+    let data = Fixtures.makeMP3(frames: 200) + lyrics3("Some words that are not sound.")
     try data.write(to: url)
-    let timesBefore = try MP3Audio(url).frames.map(\.time)
-    #expect(try MP3Audio(url).junk == [junk])
+    #expect(try !MP3Audio(url).junk.isEmpty) // the parser does not know Lyrics3
+    #expect(try clean(url))
+    let dry = try Mender.mend(url, only: [.silence], dryRun: true)
+    #expect(dry.mended.isEmpty && dry.refused.isEmpty)
+    let outcome = try Mender.mend(url, only: [.silence])
+    #expect(outcome.mended.isEmpty && outcome.refused.isEmpty)
+    #expect(outcome.undo == nil)
+    #expect(try Data(contentsOf: url) == data)
+    #expect(!FileManager.default.fileExists(atPath: Undo.fileURL(for: url).path))
+}
+
+@Test func mendingDamagedFramesLeavesUnknownBytesAlone() throws {
+    let url = tempURL("lyrics.mp3")
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
+    // Unknown bytes in the middle of the stream and a Lyrics3 block at its end.
+    let block = lyrics3("Words.")
+    try (Fixtures.makeMP3(frames: 120, junkAfter: [40: 300]) + block).write(to: url)
+    var data = try Data(contentsOf: url)
+    let middle = try #require(try MP3Audio(url).junk.first)
+    data.replaceSubrange(middle, with: Data(repeating: 0x55, count: middle.count))
+    try data.write(to: url)
+    try Fixtures.corruptMP3(url, frames: 80..<81)
+    let before = try Data(contentsOf: url)
+    let frames = try MP3Audio(url).frames
+
     let outcome = try Mender.mend(url)
     #expect(outcome.mended == [.soundDamaged])
+    #expect(try clean(url))
     let after = try Data(contentsOf: url)
-    #expect(after[junk].allSatisfy { $0 == 0 })
-    #expect(after.count == data.count)
-    #expect(try MP3Audio(url).frames.map(\.time) == timesBefore)
+    #expect(after[middle] == before[middle])
+    #expect(after.suffix(block.count) == block)
+    // Only the damaged frame's bytes changed, and only they are in the undo record.
+    let f = frames[80]
+    let differing = (0..<before.count).filter { before[$0] != after[$0] }
+    #expect(!differing.isEmpty)
+    #expect(differing.allSatisfy { (f.offset..<(f.offset + f.size)).contains($0) })
     let undo = try #require(outcome.undo)
-    #expect(undo.soundChanges == [SoundChange(offset: junk.lowerBound, original: Data(repeating: 0x55, count: junk.count))])
+    #expect(undo.soundChanges.map(\.offset) == [f.offset])
     try Undo.revert(url, with: undo)
-    #expect(try Data(contentsOf: url) == data)
+    #expect(try Data(contentsOf: url) == before)
 }
 
 @Test func dryRunChangesNothing() throws {

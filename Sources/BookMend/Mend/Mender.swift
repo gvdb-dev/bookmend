@@ -250,15 +250,17 @@ enum SilenceMend {
         let isMP3 = ext == "mp3"
         let hasDamage = !result.damagedPackets.isEmpty
 
+        // Only what the listen-through reported is changed. Bytes between MP3 frames that are
+        // no tag BookMend knows (Lyrics3, a damaged header, anything else) are left as they are.
+        guard hasDamage else { return nil }
         let plan: Plan?
         if isMP3 {
-            if hasDamage && !result.listened {
+            if !result.listened {
                 outcome.refused.append((.soundDamaged, notListened))
                 return nil
             }
             plan = try planMP3(url, damaged: result.damagedPackets)
         } else {
-            guard hasDamage else { return nil }
             if !result.listened {
                 outcome.refused.append((.soundDamaged, notListened))
                 return nil
@@ -359,12 +361,6 @@ enum SilenceMend {
                 isReplaced[index] = true
             }
         }
-        for j in mp3.junk {
-            let original = try file.bytes(j)
-            if original.allSatisfy({ $0 == 0 }) { continue }
-            edits.append(Edit(offset: j.lowerBound, original: original, replacement: Data(count: j.count)))
-        }
-        edits.sort { $0.offset < $1.offset }
         return Plan(edits: edits, replaced: replaced,
                     layout: .mp3(offsets: frames.map(\.offset), sizes: frames.map(\.size), times: frames.map(\.time),
                                  sampleRate: mp3.sampleRate, channels: mp3.channels))
