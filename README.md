@@ -141,4 +141,4 @@ Why audiobooks freeze, and how BookMend mends them: [Mending audiobook files](ht
 
 ## Licence
 
-Apache 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). The BookMend name and icon are not covered by the licence.
