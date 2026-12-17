@@ -53,9 +53,13 @@ enum Grouping {
         // An album no other file shares is a book of its own.
         groups += albumKeys.map { byAlbum[$0]! }
 
-        // Same name apart from numbers, for files without a chapter list.
+        // A file with a chapter list is a whole book: the rules below leave it alone.
+        let chaptered = Set(left.filter(hasChapters))
+        let loose = left.filter { !chaptered.contains($0) }
+
+        // Same name apart from numbers.
         var bySkeleton: [String: [URL]] = [:]
-        for url in left where !hasChapters(url) {
+        for url in loose {
             if let s = skeleton(url.lastPathComponent) { bySkeleton[s, default: []].append(url) }
         }
         var joined: Set<URL> = []
@@ -66,7 +70,7 @@ enum Grouping {
         left.removeAll { joined.contains($0) }
 
         // Track numbers.
-        let numbered = left.map { ($0, TrackNumbers.read($0)) }.filter { $0.1.track != nil }
+        let numbered = loose.filter { !joined.contains($0) }.map { ($0, TrackNumbers.read($0)) }.filter { $0.1.track != nil }
         let pairs = numbered.map { Pair(disc: $0.1.disc, track: $0.1.track!) }
         if numbered.count >= 2, Set(pairs).count == pairs.count, !pairs.allSatisfy({ $0.track == 1 }) {
             let urls = numbered.map(\.0)

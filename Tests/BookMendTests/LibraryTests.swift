@@ -49,6 +49,14 @@ private func mp3(_ folder: URL, _ name: String, track: String? = nil) throws -> 
     #expect(books.map(\.title) == ["Book 1", "Book 2"])
 }
 
+@Test func numberedSeriesWithChaptersAndTracksIsNotJoined() throws {
+    let folder = try makeFolder()
+    for n in 1...3 { try m4b(folder, "Book \(n).m4b", track: n, chapters: true) }
+    let books = Library.books(at: folder).books
+    #expect(books.count == 3)
+    #expect(books.allSatisfy { !$0.isParts })
+}
+
 @Test func partsInOneFolderAreOneBook() throws {
     let folder = try makeFolder()
     for n in [3, 1, 2] { try mp3(folder, "Part 0\(n).mp3") }
