@@ -598,3 +598,63 @@ private func unfinishedMend(in folder: URL) throws -> (url: URL, original: Data)
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == names)
     for name in names { #expect(try Data(contentsOf: dir.appendingPathComponent(name)) == before[name]) }
 }
+
+/// Dracula/CD1 and Dracula/CD2, two parts each, the parts of CD2 out of order by track number.
+private func discBook(in dir: URL) throws -> URL {
+    let dracula = dir.appendingPathComponent("Dracula")
+    for (disc, tracks) in [("CD1", [1, 2]), ("CD2", [2, 1])] {
+        let folder = dracula.appendingPathComponent(disc)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (name, track) in zip(["01.m4a", "02.m4a"], tracks) {
+            let url = folder.appendingPathComponent(name)
+            try Fixtures.makeAAC(at: url, seconds: 2 + Double(track))
+            try Fixtures.setMP4TrackNumbers(url, track: track, total: 2, disc: disc == "CD1" ? 1 : 2, discTotal: 2)
+        }
+    }
+    return dracula
+}
+
+@Test func aDiscBookAndOneOfItsDiscsNamedTogetherAreOneBook() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let dracula = try discBook(in: dir)
+    let cd1 = dracula.appendingPathComponent("CD1")
+    for args in [[dracula.path, cd1.path], [cd1.path, dracula.path]] {
+        let r = run(["check"] + args + ["--json"])
+        let reports = try JSONDecoder().decode([FileReport].self, from: Data(r.out.utf8))
+        #expect(reports.filter { $0.files != nil }.map(\.file) == [dracula.path], "\(args)")
+    }
+
+    let mended = run(["mend", cd1.path, dracula.path, "--order", "tracks", "--json"])
+    let reports = try JSONDecoder().decode([FileReport].self, from: Data(mended.out.utf8))
+    let books = reports.filter { $0.files != nil }
+    #expect(books.map(\.file) == [dracula.path])
+    // The names listed are the names the parts have now.
+    for path in books.first?.files ?? [] {
+        #expect(FileManager.default.fileExists(atPath: dracula.appendingPathComponent(path).path), "\(path)")
+    }
+    #expect(Mender.partsJournals(in: dracula).count == 1)
+    #expect(Mender.partsJournals(in: cd1).isEmpty)
+    #expect(run(["unmend", dir.path]).code == 0)
+    for disc in ["CD1", "CD2"] {
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dracula.appendingPathComponent(disc).path).sorted()
+            == ["01.m4a", "02.m4a"])
+    }
+}
+
+@Test func mendOfLooseLibraryRenamesAndReencodesNothing() async throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var before: [String: Data] = [:]
+    for (name, album, rate, channels) in [("c.m4b", "Emma", 44100.0, 2), ("b.m4b", "Persuasion", 22050.0, 1), ("a.m4b", "Sanditon", 44100.0, 2)] {
+        let url = dir.appendingPathComponent(name)
+        try Fixtures.makeAAC(at: url, seconds: 3, sampleRate: rate, channels: channels)
+        try Fixtures.setMP4Album(url, album)
+        before[name] = try Data(contentsOf: url)
+    }
+    let r = await runOffPool(["mend", dir.path, "--order", "names", "--allow-reencode"])
+    #expect(r.code == 0)
+    #expect(r.out.isEmpty)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == ["a.m4b", "b.m4b", "c.m4b"])
+    for (name, data) in before { #expect(try Data(contentsOf: dir.appendingPathComponent(name)) == data) }
+}

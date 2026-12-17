@@ -250,6 +250,7 @@ final class Runner {
         if options.mends.contains(.parts),
            let renamed = mendPartsOrder(findings.filter { $0.fault != .mixedFormats }, name: name, book: book, into: &result) {
             book = renamed
+            result.files = book.relativePaths
         }
         guard let mixed else { return }
         say(line(name, mixed))

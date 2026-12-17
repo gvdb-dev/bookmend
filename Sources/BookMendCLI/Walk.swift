@@ -45,8 +45,19 @@ func isAudioName(_ name: String) -> Bool {
 /// unless `books` is false.
 func walk(_ paths: [String], books: Bool = true) -> Walk {
     var result = Walk()
-    var bookKeys: Set<String> = []
     let fm = FileManager.default
+    // A folder named inside another named folder is sorted with that one, so its files fall
+    // into the books the outer folder makes (a disc folder into its disc book).
+    let named = Set(paths.filter { p in
+        var d: ObjCBool = false
+        return fm.fileExists(atPath: p, isDirectory: &d) && d.boolValue
+    }.map { realPath(URL(fileURLWithPath: $0)) })
+    func inside(_ folder: String) -> Bool {
+        named.contains { $0 != folder && folder.hasPrefix($0 == "/" ? "/" : $0 + "/") }
+    }
+    var sorted: Set<String> = []
+    // Every file of a book kept so far: no file is in two books.
+    var taken: Set<String> = []
     for path in paths {
         var isDirectory: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDirectory) else {
@@ -56,10 +67,14 @@ func walk(_ paths: [String], books: Bool = true) -> Walk {
         let url = URL(fileURLWithPath: path)
         if isDirectory.boolValue {
             walkFolder(url, display: path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path, into: &result)
-            // The walk above has said what could not be read; a book named twice is taken once.
-            for book in books ? Library.books(at: url).books : [] where book.isParts {
-                let key = ([realPath(book.root)] + book.files.map(realPath).sorted()).joined(separator: "\n")
-                if bookKeys.insert(key).inserted { result.books.append(book) }
+            // The walk above has said what could not be read.
+            let real = realPath(url)
+            guard books, !inside(real), sorted.insert(real).inserted else { continue }
+            for book in Library.books(at: url).books where book.isParts {
+                let files = book.files.map(realPath)
+                guard taken.isDisjoint(with: files) else { continue }
+                taken.formUnion(files)
+                result.books.append(book)
             }
         } else if isAudioName((path as NSString).lastPathComponent) {
             if result.isNew(url) { result.files.append(Item(url: url, display: path)) }

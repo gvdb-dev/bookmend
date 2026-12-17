@@ -34,7 +34,7 @@ struct FileReport: Codable, Equatable {
     var findings: [Finding]
     var mended: [Fault]
     var refused: [Refusal]
-    /// For a book in parts, its files in play order, relative to its folder. Nil for a single file.
+    /// For a book in parts, its files in name order, relative to its folder. Nil for a single file.
     var files: [String]?
 
     init(file: String, findings: [Finding] = [], mended: [Fault] = [], refused: [Refusal] = [], files: [String]? = nil) {

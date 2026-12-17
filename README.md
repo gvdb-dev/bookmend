@@ -90,7 +90,7 @@ Each original is kept beside its file as `<name>.before-bookmend.<ext>`, and the
 
 ### Output and exit codes
 
-Plain output is one line per finding, `<path>: <sentence>`, and one line per mend or refusal. `--json` prints an array of `{ "file", "findings", "mended", "refused" }` and nothing else on standard output; each finding has `fault`, `detail`, `spans` and `severity`. The entry for a book in parts also has `files`, its parts in play order, each a path from the book's folder.
+Plain output is one line per finding, `<path>: <sentence>`, and one line per mend or refusal. `--json` prints an array of `{ "file", "findings", "mended", "refused" }` and nothing else on standard output; each finding has `fault`, `detail`, `spans` and `severity`. The entry for a book in parts also has `files`, its parts in name order, each a path from the book's folder.
 
 | Exit | Meaning |
 | --- | --- |
