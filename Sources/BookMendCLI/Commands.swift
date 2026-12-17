@@ -333,11 +333,18 @@ final class Runner {
         // Undone in the reverse of the order a mend works in. A part is re-encoded after it is
         // renamed, so its kept original goes by its new name: re-encodes are put back first.
         // Then the parts of books: that restores the names the files' own undo files go by.
+        // Then the mends of single files, and after each a re-encode made before that mend.
         let first = walk(options.paths, books: false)
         for p in first.problems { problem(p.path, p.reason) }
         var reverted: Set<String> = []
         each(first.files) { item in
-            if revertReencode(item) { reverted.insert(item.url.standardizedFileURL.path) }
+            // A file whose mend is still to be undone is not done yet.
+            switch revertReencode(item) {
+            case .failed: reverted.insert(item.url.standardizedFileURL.path)
+            case .done where !FileManager.default.fileExists(atPath: undoFileURL(for: item.url).path):
+                reverted.insert(item.url.standardizedFileURL.path)
+            default: break
+            }
         }
         each(first.folders) { folder in
             for journal in Mender.partsJournals(in: folder.url) { unmendJournal(journal, name: folder.display) }
@@ -346,6 +353,7 @@ final class Runner {
         let given = Set(options.paths)
         each(second.files.filter { !reverted.contains($0.url.standardizedFileURL.path) }) {
             unmendFile($0, explicit: given.contains($0.display))
+            _ = revertReencode($0)
         }
     }
 
@@ -367,23 +375,33 @@ final class Runner {
         }
     }
 
-    /// Puts back the original of a re-encoded file, one with a kept original and no undo file.
-    /// True when it was put back, or when trying failed and was reported.
-    private func revertReencode(_ item: Item) -> Bool {
+    enum Reverted { case none, done, failed }
+
+    /// Puts back the original of a re-encoded file, one with a kept original. When the file has
+    /// an undo file too, only when the kept original is the file that mend left (the mend came
+    /// first), so the mend can be undone next. `.failed` when trying failed and was reported.
+    private func revertReencode(_ item: Item) -> Reverted {
         let fm = FileManager.default
-        guard !fm.fileExists(atPath: undoFileURL(for: item.url).path),
-              fm.fileExists(atPath: Reencode.keptURL(for: item.url).path) else { return false }
+        let kept = Reencode.keptURL(for: item.url)
+        guard fm.fileExists(atPath: kept.path) else { return .none }
+        let undoFile = undoFileURL(for: item.url)
+        if fm.fileExists(atPath: undoFile.path) {
+            guard let data = try? Data(contentsOf: undoFile),
+                  let record = try? JSONDecoder().decode(UndoRecord.self, from: data),
+                  let keptHash = try? SafeUpdate.sha256(of: kept), keptHash == record.sha256After else { return .none }
+        }
         let name = item.display
         do {
             try Reencode.revert(item.url)
             say("\(name): put back the original from before the re-encode")
             unmendReports.append(UnmendReport(file: name, unmended: true, note: nil))
+            return .done
         } catch {
             say("\(name): not unmended: \(reason(error))")
             unmendReports.append(UnmendReport(file: name, unmended: false, note: reason(error)))
             raise(1)
+            return .failed
         }
-        return true
     }
 
     private func unmendFile(_ item: Item, explicit: Bool) {

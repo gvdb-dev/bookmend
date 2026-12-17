@@ -201,3 +201,28 @@ private func mp3(_ folder: URL, _ name: String, track: String? = nil) throws -> 
     #expect(walk.books.map(\.title) == ["A"])
     #expect(walk.problems.map(\.path) == [locked.path])
 }
+
+@Test func identitySurvivesAnISO8601RoundTrip() throws {
+    let folder = try makeFolder()
+    let url = try m4b(folder, "A.m4b")
+    try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000.678)],
+                                          ofItemAtPath: url.path)
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let stored = try decoder.decode([FileIdentity].self, from: try encoder.encode(try Book(root: url, files: [url]).identity()))
+    #expect(stored == (try Book(root: url, files: [url]).identity()))
+}
+
+@Test func aRetaggedBookIsTheSameBook() throws {
+    let folder = try makeFolder()
+    let url = try m4b(folder, "A.m4b")
+    let before = Book(root: url, files: [url])
+    try Fixtures.setMP4Album(url, "Emma")
+    let after = Book(root: url, files: [url])
+    #expect(before.title != after.title)
+    #expect(before == after)
+    #expect(Set([before, after]).count == 1)
+    #expect(before != Book(root: folder, files: [url]))
+}

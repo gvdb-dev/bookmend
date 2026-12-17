@@ -1,7 +1,8 @@
 import Foundation
 
 /// A file as it was when last seen: its path, size and modification date. A change to either
-/// means the file is not the one that was checked.
+/// means the file is not the one that was checked. The date is in whole seconds, so it reads
+/// back the same from JSON with ISO 8601 dates.
 public struct FileIdentity: Codable, Hashable, Sendable {
     public var path: String
     public var size: Int
@@ -12,11 +13,13 @@ public struct FileIdentity: Codable, Hashable, Sendable {
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         path = url.path
         size = (attributes[.size] as? NSNumber)?.intValue ?? 0
-        modified = attributes[.modificationDate] as? Date ?? .distantPast
+        let date = attributes[.modificationDate] as? Date ?? .distantPast
+        modified = Date(timeIntervalSince1970: date.timeIntervalSince1970.rounded(.down))
     }
 }
 
-/// One book: a single file, or the parts that play as one.
+/// One book: a single file, or the parts that play as one. Two books are equal when they have
+/// the same root and files: the title is not compared, so a retag leaves the book the same.
 public struct Book: Sendable, Equatable, Hashable {
     /// The file for a single-file book; the folder that holds the parts (the parent of the
     /// disc folders for a disc book) for a book in parts.
@@ -41,7 +44,7 @@ public struct Book: Sendable, Equatable, Hashable {
         try files.map(FileIdentity.init)
     }
 
-    /// `files` as paths relative to `root` (just the name for a single folder).
+    /// `files` as paths relative to `root` (just the name for a single file).
     public var relativePaths: [String] {
         let base = root.standardizedFileURL.pathComponents
         return files.map { file in
@@ -49,5 +52,12 @@ public struct Book: Sendable, Equatable, Hashable {
             guard parts.count > base.count, Array(parts.prefix(base.count)) == base else { return file.lastPathComponent }
             return parts.dropFirst(base.count).joined(separator: "/")
         }
+    }
+
+    public static func == (a: Book, b: Book) -> Bool { a.root == b.root && a.files == b.files }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(root)
+        hasher.combine(files)
     }
 }

@@ -208,7 +208,9 @@ extension Fixtures {
         var out: [Piece] = []
         var pos = r.lowerBound
         while r.upperBound - pos >= 8 {
-            let size = be32(d, pos)
+            var size = be32(d, pos)
+            // Size 1: the real size follows the type, in 64 bits.
+            if size == 1, r.upperBound - pos >= 16 { size = be32(d, pos + 8) << 32 | be32(d, pos + 12) }
             guard size >= 8, size <= r.upperBound - pos else { throw MP4Error.malformed("box at \(pos)") }
             let type = String(decoding: d[(d.startIndex + pos + 4)..<(d.startIndex + pos + 8)], as: UTF8.self)
             out.append(Piece(type: type, start: pos, size: size))

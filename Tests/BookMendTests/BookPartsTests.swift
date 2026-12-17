@@ -149,6 +149,10 @@ private func book(in folder: URL, album: String) throws -> Book {
     #expect(try Mender.unmendParts(journal: old).isEmpty)
     #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("a.mp3").path))
     #expect(Mender.partsJournals(in: dir) == [new])
+    // A version 3 journal from before the book's files were recorded still reads.
+    let earlier = dir.appendingPathComponent(".bookmend-parts-undo.ba9876543210.json")
+    try Data(#"{"version": 3, "tempID": "abc123", "phase": "planned", "renames": [], "trashed": []}"#.utf8).write(to: earlier)
+    #expect(try Mender.readJournal(earlier).book == nil)
 }
 
 @Test func discFolderGivesTheDisc() throws {
@@ -304,4 +308,29 @@ func interruptedDiscBookMendIsFoundAndPutBack(stage: PartsStage) throws {
     #expect(throws: refused) { try Mender.reencodeParts(of: book) }
     #expect(try contents(dir) == before)
     #expect(Mender.partsJournals(in: dir).isEmpty)
+}
+
+@Test func aMendThatOnlyTrashesACopyCanBePutBackByBook() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "1 - a.mp3", frames: 11, album: "Emma")
+    try mp3(dir, "2 - b.mp3", frames: 12, album: "Emma")
+    try mp3(dir, "2 - b copy.mp3", frames: 12, album: "Emma")
+    let before = try contents(dir)
+    let parts = try book(in: dir, album: "Emma")
+    #expect(parts.files.count == 3)
+
+    let out = try Mender.mendParts(of: parts, order: .names, dryRun: false)
+    #expect(out.renames.isEmpty && out.trashed == ["2 - b copy.mp3"])
+    let mended = try book(in: dir, album: "Emma")
+    #expect(mended.relativePaths == ["1 - a.mp3", "2 - b.mp3"])
+    #expect(Mender.existingPartsJournal(for: mended) == out.undoFile)
+    #expect(throws: PartsError.undoFirst) { try Mender.mendParts(of: mended, order: .names, dryRun: false) }
+    #expect(try Mender.unmendParts(of: mended).isEmpty)
+    #expect(try contents(dir) == before)
+}
+
+@Test func partsOutcomeIsSendable() {
+    func sendable<T: Sendable>(_ value: T) -> T { value }
+    #expect(sendable(PartsOutcome()).renames.isEmpty)
 }

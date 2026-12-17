@@ -658,3 +658,50 @@ private func discBook(in dir: URL) throws -> URL {
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == ["a.m4b", "b.m4b", "c.m4b"])
     for (name, data) in before { #expect(try Data(contentsOf: dir.appendingPathComponent(name)) == data) }
 }
+
+@Test func unmendPutsBackAPartMendedAndReencodedInOneRun() async throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let odd = dir.appendingPathComponent("02.m4a")
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("01.m4a"), seconds: 6)
+    try Fixtures.makeAAC(at: odd, seconds: 3, sampleRate: 22050, channels: 1)
+    try Fixtures.moveIndexToEnd(odd)
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("03.m4a"), seconds: 7)
+    var before: [String: Data] = [:]
+    for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) {
+        before[name] = try Data(contentsOf: dir.appendingPathComponent(name))
+    }
+
+    let done = await runOffPool(["mend", dir.path, "--order", "names", "--allow-reencode"])
+    #expect(done.code == 0, "\(done.out)")
+    let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+    #expect(names.contains { $0.hasSuffix(".bookmend-undo.json") }, "\(names)")
+    #expect(names.contains { $0.contains(".before-bookmend.") }, "\(names)")
+    let back = run(["unmend", dir.path])
+    #expect(back.code == 0, "\(back.out)")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == before.keys.sorted())
+    for (name, data) in before { #expect(try Data(contentsOf: dir.appendingPathComponent(name)) == data, "\(name)") }
+}
+
+@Test func unmendPutsBackAReencodeAndALaterMendInOneGo() async throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let odd = dir.appendingPathComponent("02.m4a")
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("01.m4a"), seconds: 6)
+    try Fixtures.makeAAC(at: odd, seconds: 3, sampleRate: 22050, channels: 1)
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("03.m4a"), seconds: 7)
+    var before: [String: Data] = [:]
+    for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) {
+        before[name] = try Data(contentsOf: dir.appendingPathComponent(name))
+    }
+
+    #expect(await runOffPool(["mend", dir.path, "--only", "reencode", "--allow-reencode"]).code == 0)
+    try Fixtures.setMovieDuration(odd, seconds: 30)
+    let later = run(["mend", odd.path, "--only", "length"])
+    #expect(later.code == 0, "\(later.out)")
+    #expect(FileManager.default.fileExists(atPath: undoURL(odd).path))
+    let back = run(["unmend", dir.path])
+    #expect(back.code == 0, "\(back.out)")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == before.keys.sorted())
+    for (name, data) in before { #expect(try Data(contentsOf: dir.appendingPathComponent(name)) == data, "\(name)") }
+}

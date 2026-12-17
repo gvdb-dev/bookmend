@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-public struct PartsOutcome {
+public struct PartsOutcome: Sendable {
     /// The renames done (or planned), old path and new path, relative to the book's folder.
     public var renames: [(from: String, to: String)]
     /// Paths of the duplicate files sent (or to be sent) to the Trash, relative to the book's folder.
@@ -84,11 +84,15 @@ struct PartsUndoFile: Codable, Equatable {
     var phase: Phase
     var renames: [Rename]
     var trashed: [Trashed]
+    /// The book's files after the mend, the copies sent to the Trash left out. Nil in journals
+    /// written before 0.2.0.
+    var book: [String]? = nil
 
     /// Where the journal's parts can be now, lowercased: old names until they move, then
-    /// temporary names, then final names.
+    /// temporary names, then final names, and the book's files after the mend. A mend that
+    /// only sent copies to the Trash is found by the files it kept.
     var paths: Set<String> {
-        var out: Set<String> = []
+        var out = Set((book ?? []).map { $0.lowercased() })
         for r in renames {
             switch phase {
             case .planned: out.insert(r.from.lowercased())
@@ -107,7 +111,7 @@ struct PartsUndoFile: Codable, Equatable {
         func folder(_ p: String) -> String { (p as NSString).deletingLastPathComponent }
         return renames.allSatisfy { r in
             [r.from, r.temp, r.to].allSatisfy(safe) && folder(r.temp) == folder(r.from) && folder(r.to) == folder(r.from)
-        } && trashed.allSatisfy { safe($0.name) }
+        } && trashed.allSatisfy { safe($0.name) } && (book ?? []).allSatisfy(safe)
     }
 }
 
@@ -141,7 +145,8 @@ extension Mender {
     }
 
     /// The journal of an earlier mend of this book, if any: one in the book's folder, or in a
-    /// folder of its files, that says one of its parts can be where a file of the book is now.
+    /// folder of its files, that says one of its parts or kept files can be where a file of the
+    /// book is now.
     /// A journal that cannot be read counts, so nothing is mended over it. Used by
     /// `unmendParts(of:)` and to refuse a second mend, since renames change the paths.
     public static func existingPartsJournal(for book: Book) -> URL? {
@@ -254,7 +259,8 @@ extension Mender {
             tempID: id,
             phase: .planned,
             renames: renames.map { .init(from: $0.from, temp: temp($0.from, id), to: $0.to, sidecar: hasSidecar($0.from) ? true : nil) },
-            trashed: extras.map { .init(name: $0, trashURL: nil, sidecar: hasSidecar($0) ? true : nil) })
+            trashed: extras.map { .init(name: $0, trashURL: nil, sidecar: hasSidecar($0) ? true : nil) },
+            book: kept.map { p in renames.first { $0.from == p.path }?.to ?? p.path })
         do { try write(record, to: undoURL) } catch {
             throw PartsError.failed("Nothing was changed: the undo file could not be written (\(Self.reason(error))).")
         }
