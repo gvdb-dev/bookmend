@@ -144,21 +144,29 @@ public enum Reencode {
     public enum RevertError: Error, Equatable, LocalizedError {
         /// The kept original is not there; the path looked at.
         case noOriginal(String)
+        /// The kept original is a link, folder or other special file; its path.
+        case notAFile(String)
 
         public var errorDescription: String? {
             switch self {
             case .noOriginal(let path): "The original was not found at \(path), so nothing was changed."
+            case .notAFile(let path): "The original at \(path) is not a plain file, so nothing was changed."
             }
         }
     }
 
     /// Puts the kept original back at `url` with one `rename(2)`, which removes the
     /// re-encoded file. Throws `RevertError.noOriginal` when the kept original is missing, and
-    /// a `POSIXError` if the rename fails; either way nothing is changed.
+    /// `RevertError.notAFile` when it is a link, folder or other special file, and a
+    /// `POSIXError` if the rename fails; each way nothing is changed.
+    ///
+    /// `url` must be the file the re-encode wrote: this cannot tell. Callers check it (the app
+    /// by the file's identity, the CLI because the user names the file).
     public static func revert(_ url: URL) throws {
         let kept = keptURL(for: url)
         var info = stat()
         guard lstat(kept.path, &info) == 0 else { throw RevertError.noOriginal(kept.path) }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw RevertError.notAFile(kept.path) }
         guard Darwin.rename(kept.path, url.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }

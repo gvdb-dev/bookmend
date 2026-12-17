@@ -526,3 +526,24 @@ private final class Events: @unchecked Sendable {
     #expect(throws: Reencode.RevertError.noOriginal(kept.path)) { try Reencode.revert(url) }
     #expect(try SafeUpdate.sha256(of: url) == now)
 }
+
+@Test func revertRefusesAKeptLinkOrFolder() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 10, sampleRate: 22050, channels: 1)
+    let kept = try await offPool { try Reencode.reencode(url, to: AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)) }
+    let real = dir.appendingPathComponent("real.m4b")
+    try FileManager.default.moveItem(at: kept, to: real)
+    let now = try SafeUpdate.sha256(of: url)
+
+    try FileManager.default.createSymbolicLink(at: kept, withDestinationURL: real)
+    #expect(throws: Reencode.RevertError.notAFile(kept.path)) { try Reencode.revert(url) }
+    #expect(try SafeUpdate.sha256(of: url) == now)
+    #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: kept.path)) != nil)
+
+    try FileManager.default.removeItem(at: kept)
+    try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: false)
+    #expect(throws: Reencode.RevertError.notAFile(kept.path)) { try Reencode.revert(url) }
+    #expect(try SafeUpdate.sha256(of: url) == now)
+}
