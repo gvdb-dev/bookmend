@@ -31,12 +31,17 @@ public enum TrackNumbers {
 
     // MARK: MP4
 
-    private static func mp4(_ f: MappedFile) throws -> TrackNumber {
-        guard f.count >= 8, try f.u32(at: 4) == 0x6674_7970 else { return TrackNumber() }
+    /// The `ilst` box of an MP4 file, nil when the file has none.
+    static func ilst(_ f: MappedFile) throws -> Box? {
+        guard f.count >= 8, try f.u32(at: 4) == 0x6674_7970 else { return nil }
         guard let udta = try Boxes.find(["moov", "udta"], in: f),
-              let meta = try Boxes.child("meta", of: udta, in: f), meta.body.count >= 4 else { return TrackNumber() }
+              let meta = try Boxes.child("meta", of: udta, in: f), meta.body.count >= 4 else { return nil }
         let inside = (meta.body.lowerBound + 4)..<meta.body.upperBound
-        guard let ilst = try Boxes.children(of: inside, in: f).first(where: { $0.type == "ilst" }) else { return TrackNumber() }
+        return try Boxes.children(of: inside, in: f).first(where: { $0.type == "ilst" })
+    }
+
+    private static func mp4(_ f: MappedFile) throws -> TrackNumber {
+        guard let ilst = try ilst(f) else { return TrackNumber() }
         var out = TrackNumber()
         for item in try Boxes.children(of: ilst.body, in: f) where item.type == "trkn" || item.type == "disk" {
             guard let data = try Boxes.child("data", of: item, in: f), data.body.count >= 8 else { continue }
@@ -59,14 +64,30 @@ public enum TrackNumbers {
     // MARK: ID3v2
 
     private static func id3(_ f: MappedFile) throws -> TrackNumber {
-        guard f.count >= 10 else { return TrackNumber() }
+        var out = TrackNumber()
+        for (id, body) in try id3Frames(f) where id == "TRCK" || id == "TPOS" {
+            let (number, total) = parse(decodeText(body))
+            if id == "TRCK" {
+                out.track = number
+                out.total = total
+            } else {
+                out.disc = number
+            }
+        }
+        return out
+    }
+
+    /// The frames of an ID3v2.3 or 2.4 tag at the start of a file, as id and body, in order.
+    /// Empty for any other version.
+    static func id3Frames(_ f: MappedFile) throws -> [(id: String, body: Data)] {
+        guard f.count >= 10 else { return [] }
         let version = Int(try f.u8(at: 3))
-        guard version == 3 || version == 4 else { return TrackNumber() }
+        guard version == 3 || version == 4 else { return [] }
         let flags = try f.u8(at: 5)
         var size = 0
         for i in 6..<10 {
             let b = Int(try f.u8(at: i))
-            guard b < 0x80 else { return TrackNumber() }
+            guard b < 0x80 else { return [] }
             size = size << 7 | b
         }
         let end = min(10 + size, f.count)
@@ -76,11 +97,11 @@ public enum TrackNumbers {
         if flags & 0x40 != 0 {
             // An extended header: its size is syncsafe and counts itself in 2.4, plain and
             // without itself in 2.3.
-            guard tag.count >= 4 else { return TrackNumber() }
+            guard tag.count >= 4 else { return [] }
             let b = tag.prefix(4).map { Int($0) }
             pos = version == 4 ? (b[0] << 21 | b[1] << 14 | b[2] << 7 | b[3]) : (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) + 4
         }
-        var out = TrackNumber()
+        var frames: [(id: String, body: Data)] = []
         while pos >= 0, tag.count - pos >= 10 {
             let base = tag.startIndex + pos
             let idBytes = tag[base..<base + 4]
@@ -90,19 +111,12 @@ public enum TrackNumbers {
             let frameSize = version == 4 ? (s[0] << 21 | s[1] << 14 | s[2] << 7 | s[3]) : (s[0] << 24 | s[1] << 16 | s[2] << 8 | s[3])
             let start = pos + 10
             guard frameSize >= 0, frameSize <= tag.count - start else { break }
-            if id == "TRCK" || id == "TPOS", frameSize >= 1 {
-                let text = decodeText(tag[(tag.startIndex + start)..<(tag.startIndex + start + frameSize)])
-                let (number, total) = parse(text)
-                if id == "TRCK" {
-                    out.track = number
-                    out.total = total
-                } else {
-                    out.disc = number
-                }
+            if frameSize >= 1 {
+                frames.append((id, tag[(tag.startIndex + start)..<(tag.startIndex + start + frameSize)]))
             }
             pos = start + frameSize
         }
-        return out
+        return frames
     }
 
     private static func removeUnsynchronisation(_ d: Data) -> Data {
@@ -118,7 +132,7 @@ public enum TrackNumbers {
     }
 
     /// A text frame's body: an encoding byte, then the text.
-    private static func decodeText(_ body: Data) -> String {
+    static func decodeText(_ body: Data) -> String {
         guard let encoding = body.first else { return "" }
         let text = body.dropFirst()
         let string: String?
