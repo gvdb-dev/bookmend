@@ -20,7 +20,8 @@ func bookmend(arguments: [String], console: Console) -> Int32 {
 
 func undoFileURL(for url: URL) -> URL { Undo.fileURL(for: url) }
 
-private let partsJournalName = ".bookmend-parts-undo.json"
+/// A book in parts and its name in the output: its folder's path as the user would write it.
+typealias NamedBook = (book: Book, name: String)
 
 final class Runner {
     let options: Options
@@ -53,7 +54,7 @@ final class Runner {
     var stopped = false
 
     /// Runs `body` on each item, unless the user has asked to stop.
-    func each(_ items: [Item], _ body: (Item) -> Void) {
+    func each<T>(_ items: [T], _ body: (T) -> Void) {
         for item in items {
             if stopped || console.isCancelled() { stopped = true; return }
             body(item)
@@ -64,10 +65,11 @@ final class Runner {
         if options.command == .unmend { unmend() } else {
             let found = walk(options.paths)
             for p in found.problems { problem(p.path, p.reason) }
+            let books: [NamedBook] = found.books.map { ($0, found.display($0)) }
             switch options.command {
-            case .check: each(found.files, check); each(found.books, checkBook)
-            case .listen: each(found.files, listen); each(found.books, checkBook)
-            case .mend: each(found.files, mend); each(found.books, mendBook)
+            case .check: each(found.files, check); each(books, checkBook)
+            case .listen: each(found.files, listen); each(books, checkBook)
+            case .mend: each(found.files, mend); each(books, mendBook)
             case .unmend: break
             }
         }
@@ -108,12 +110,14 @@ final class Runner {
         quick + heard.findings.filter { f in !quick.contains { $0.fault == f.fault } }
     }
 
-    func checkBook(_ book: Item) {
-        do { report(book.display, try Parts.findings(in: book.url)) } catch { problem(book.display, reason(error)) }
+    func checkBook(_ named: NamedBook) {
+        do {
+            report(named.name, try Parts.findings(for: named.book), files: named.book.relativePaths)
+        } catch { problem(named.name, bookReason(error)) }
     }
 
-    func report(_ path: String, _ findings: [Finding]) {
-        reports.append(FileReport(file: path, findings: findings))
+    func report(_ path: String, _ findings: [Finding], files: [String]? = nil) {
+        reports.append(FileReport(file: path, findings: findings, files: files))
         for f in findings { say(line(path, f)) }
         if !findings.isEmpty { raise(1) }
     }
@@ -136,7 +140,7 @@ final class Runner {
 
     // MARK: mend
 
-    /// The mends for a single file: parts belong to the folder.
+    /// The mends for a single file: parts belong to the book.
     var fileMends: Set<Mend> { options.mends.subtracting([.parts]) }
 
     /// The faults the selected mends can mend.
@@ -230,21 +234,22 @@ final class Runner {
 
     static let reencodeNeedsFlag = "re-encoding loses quality; run with --allow-reencode"
 
-    func mendBook(_ book: Item) {
+    func mendBook(_ named: NamedBook) {
         let reencode = options.mends.contains(.reencode)
         guard options.mends.contains(.parts) || reencode else { return }
-        let name = book.display
+        var (book, name) = named
         let findings: [Finding]
-        do { findings = try Parts.findings(in: book.url) } catch { return problem(name, reason(error)) }
-        var result = FileReport(file: name, findings: findings)
+        do { findings = try Parts.findings(for: book) } catch { return problem(name, bookReason(error)) }
+        var result = FileReport(file: name, findings: findings, files: book.relativePaths)
         defer { reports.append(result); if !result.refused.isEmpty { raise(1) } }
         guard !findings.isEmpty else { return }
 
         // The parts in another format than the rest: re-encoded only with --allow-reencode.
         // Renaming comes first, so a kept original is named after its part's final name.
         let mixed = findings.first { $0.fault == .mixedFormats }
-        if options.mends.contains(.parts) {
-            mendPartsOrder(findings.filter { $0.fault != .mixedFormats }, name: name, book: book, into: &result)
+        if options.mends.contains(.parts),
+           let renamed = mendPartsOrder(findings.filter { $0.fault != .mixedFormats }, name: name, book: book, into: &result) {
+            book = renamed
         }
         guard let mixed else { return }
         say(line(name, mixed))
@@ -254,7 +259,7 @@ final class Runner {
             return
         }
         do {
-            let outcome = try Mender.reencodeParts(in: book.url, dryRun: options.dryRun)
+            let outcome = try Mender.reencodeParts(of: book, dryRun: options.dryRun)
             for part in outcome.reencoded {
                 say("\(name): \(options.dryRun ? "would re-encode" : "re-encoded") \(part.name) to the format of the rest of the book")
                 if let kept = part.kept { say("\(name): the original of \(part.name) is kept at \(kept.path)") }
@@ -266,15 +271,16 @@ final class Runner {
             if outcome.refused.isEmpty && !outcome.reencoded.isEmpty { result.mended.append(.mixedFormats) }
             if options.dryRun && !outcome.reencoded.isEmpty { raise(1) }
         } catch {
-            let why = reason(error)
+            let why = bookReason(error)
             result.refused.append(Refusal(fault: .mixedFormats, reason: why))
             say("\(name): not mended: \(why)")
         }
     }
 
     /// Order and repeated parts, mended by renaming with `--order`; a missing part is reported.
-    private func mendPartsOrder(_ findings: [Finding], name: String, book: Item, into result: inout FileReport) {
-        guard !findings.isEmpty else { return }
+    /// Returns the book as it is after the renames, when there were any.
+    private func mendPartsOrder(_ findings: [Finding], name: String, book: Book, into result: inout FileReport) -> Book? {
+        guard !findings.isEmpty else { return nil }
         guard let order = options.order else {
             let why = "add --order tracks or --order names to mend"
             for f in findings {
@@ -282,7 +288,7 @@ final class Runner {
                 result.refused.append(Refusal(fault: f.fault, reason: why))
             }
             say("\(name): \(why)")
-            return
+            return nil
         }
 
         // Only a wrong order and repeated parts are mended here; the rest is reported.
@@ -293,39 +299,58 @@ final class Runner {
             say(line(name, f))
             say("\(name): not mended: \(label(f.fault)): \(why)")
         }
-        guard !mendable.isEmpty else { return }
+        guard !mendable.isEmpty else { return nil }
         do {
-            let outcome = try Mender.mendParts(in: book.url, order: order, dryRun: options.dryRun)
+            let outcome = try Mender.mendParts(of: book, order: order, dryRun: options.dryRun)
             let verb = options.dryRun ? "would rename" : "renamed"
             for r in outcome.renames { say("\(name): \(verb) \(r.from) to \(r.to)") }
             for t in outcome.trashed { say("\(name): \(options.dryRun ? "would move" : "moved") \(t) to the Trash") }
             result.mended += mendable.map(\.fault)
-            if options.dryRun { raise(1) }
+            if options.dryRun { raise(1); return nil }
+            return renamed(book, outcome)
         } catch {
-            let why = reason(error)
+            let why = bookReason(error)
             for f in mendable { result.refused.append(Refusal(fault: f.fault, reason: why)) }
             say("\(name): not mended: \(why)")
+            return nil
         }
+    }
+
+    /// The book after a parts mend: its files under their new names, in the new order, without
+    /// the ones sent to the Trash.
+    private func renamed(_ book: Book, _ outcome: PartsOutcome) -> Book {
+        let to = Dictionary(outcome.renames.map { ($0.from, $0.to) }, uniquingKeysWith: { first, _ in first })
+        let trashed = Set(outcome.trashed)
+        let paths = book.relativePaths.filter { !trashed.contains($0) }.map { to[$0] ?? $0 }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return Book(root: book.root, files: paths.map { book.root.appendingPathComponent($0) })
     }
 
     // MARK: unmend
 
     func unmend() {
-        // Folders first: putting parts back restores the names the files' own undo files go by.
-        let first = walk(options.paths)
+        // Undone in the reverse of the order a mend works in. A part is re-encoded after it is
+        // renamed, so its kept original goes by its new name: re-encodes are put back first.
+        // Then the parts of books: that restores the names the files' own undo files go by.
+        let first = walk(options.paths, books: false)
         for p in first.problems { problem(p.path, p.reason) }
-        for folder in first.folders where FileManager.default.fileExists(atPath: folder.url.appendingPathComponent(partsJournalName).path) {
-            unmendFolder(folder)
+        var reverted: Set<String> = []
+        each(first.files) { item in
+            if revertReencode(item) { reverted.insert(item.url.standardizedFileURL.path) }
         }
-        let second = walk(options.paths)
+        each(first.folders) { folder in
+            for journal in Mender.partsJournals(in: folder.url) { unmendJournal(journal, name: folder.display) }
+        }
+        let second = walk(options.paths, books: false)
         let given = Set(options.paths)
-        each(second.files) { unmendFile($0, explicit: given.contains($0.display)) }
+        each(second.files.filter { !reverted.contains($0.url.standardizedFileURL.path) }) {
+            unmendFile($0, explicit: given.contains($0.display))
+        }
     }
 
-    private func unmendFolder(_ folder: Item) {
-        let name = folder.display
+    private func unmendJournal(_ journal: URL, name: String) {
         do {
-            let stuck = try Mender.unmendParts(in: folder.url)
+            let stuck = try Mender.unmendParts(journal: journal)
             if stuck.isEmpty {
                 say("\(name): the parts are back under their old names")
                 unmendReports.append(UnmendReport(file: name, unmended: true, note: nil))
@@ -341,6 +366,25 @@ final class Runner {
         }
     }
 
+    /// Puts back the original of a re-encoded file, one with a kept original and no undo file.
+    /// True when it was put back, or when trying failed and was reported.
+    private func revertReencode(_ item: Item) -> Bool {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: undoFileURL(for: item.url).path),
+              fm.fileExists(atPath: Reencode.keptURL(for: item.url).path) else { return false }
+        let name = item.display
+        do {
+            try Reencode.revert(item.url)
+            say("\(name): put back the original from before the re-encode")
+            unmendReports.append(UnmendReport(file: name, unmended: true, note: nil))
+        } catch {
+            say("\(name): not unmended: \(reason(error))")
+            unmendReports.append(UnmendReport(file: name, unmended: false, note: reason(error)))
+            raise(1)
+        }
+        return true
+    }
+
     private func unmendFile(_ item: Item, explicit: Bool) {
         let name = item.display
         let undoFile = undoFileURL(for: item.url)
@@ -351,14 +395,7 @@ final class Runner {
             raise(1)
         }
         guard fm.fileExists(atPath: undoFile.path) else {
-            let kept = Reencode.keptURL(for: item.url)
-            if fm.fileExists(atPath: kept.path) {
-                let note = "it was re-encoded, so there is no undo file; the original is at \(kept.path) and nothing was changed"
-                if explicit { refuse(note) } else {
-                    say("\(name): \(note)")
-                    unmendReports.append(UnmendReport(file: name, unmended: false, note: note))
-                }
-            } else if explicit {
+            if explicit {
                 say("\(name): nothing to undo")
                 unmendReports.append(UnmendReport(file: name, unmended: false, note: "nothing to undo"))
             }
@@ -387,4 +424,10 @@ final class Runner {
             refuse(reason(error))
         }
     }
+}
+
+/// `reason`, for an error from a call on one book: the library's own text says "this folder".
+func bookReason(_ error: Error) -> String {
+    if case PartsError.undoFirst = error { return "This book has an undo file from an earlier mend. Undo that first." }
+    return reason(error)
 }

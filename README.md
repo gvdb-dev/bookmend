@@ -36,6 +36,16 @@ BookMend needs macOS 15 or later, runs on Apple silicon and Intel, and has no de
 
 MP3 files are checked for damaged sound and for parts. The index and the length are M4B and M4A only.
 
+### How books are found
+
+BookMend sorts the files in a folder into books, so a folder of whole books, one file each, is not taken for one book in parts. Files in the same folder are one book when:
+
+- they have the same album tag;
+- their names are the same apart from the numbers in them (`Part 1.mp3`, `Part 2.mp3`);
+- or they have track numbers, none repeated.
+
+Disc folders side by side (`CD1`, `CD2`, or `Disc 1`, `Part 2`) are one book, named after the folder that holds them. A file with chapters is always a book of its own. A file that joins no other is a book of its own.
+
 ## Usage
 
 ```
@@ -48,10 +58,10 @@ bookmend unmend <files or folders>...
 
 Common options: `--json`, `-h` or `--help`, `--version`.
 
-- `check` reads the structure of each file, which is fast: an index stored at the end, a wrong length, chapters that disagree or are broken. For a folder holding more than one audio file (a book in parts) it also looks for missing, repeated and misordered parts, and mixed formats.
+- `check` reads the structure of each file, which is fast: an index stored at the end, a wrong length, chapters that disagree or are broken. For each book in parts it also looks for missing, repeated and misordered parts, and mixed formats.
 - `listen` also decodes every packet of sound and reports where it is damaged, with the times, how much is lost, and whether the copy is worth replacing.
 - `mend` fixes what it can. Without `--only` it does silence, index, length, chapters and parts. Damaged sound is replaced with silence of the same length, so nothing moves. In an MP3 only the frames found damaged are changed, and bytes between frames that are not sound, such as a Lyrics3 block, are left as they are. On an MP3 the index and length mends are skipped; if you name them in `--only`, BookMend says so on standard error. `--dry-run` says what would change and writes nothing.
-- `unmend` puts a file back exactly as it was.
+- `unmend` puts a file back exactly as it was, puts back the parts of a book under their old names, and puts back the original of a re-encoded file.
 
 Folders are searched, subfolders included, for `.m4b`, `.m4a` and `.mp3` files. Hidden files are left out.
 
@@ -61,24 +71,26 @@ Every mend writes `<file name>.bookmend-undo.json` beside the file, and `bookmen
 
 While an undo file is there, BookMend will not mend that file again until it is undone. The one exception is an undo file from a mend that never finished (the process stopped after the undo file was written and before the swap): the file is still exactly as it was, so `mend` and `unmend` remove that undo file and say so.
 
-Mending the parts of a folder keeps `.bookmend-parts-undo.json` in the folder; `bookmend unmend <folder>` reads that.
+Mending the parts of a book keeps an undo file, `.bookmend-parts-undo.<key>.json`, in the book's folder; `bookmend unmend <folder>` reads every one in that folder and the folders below it, and the `.bookmend-parts-undo.json` that BookMend 0.1.0 wrote too.
 
 ### Parts
 
-Putting the parts of a book in order, or sending a repeated part to the Trash, needs `--order tracks` (by track number) or `--order names` (by file name). Without it the faults are reported and nothing is renamed.
+A book in parts is found as described in [How books are found](#how-books-are-found), and its parts are checked and mended together. Its name in the output is its folder's path; for disc folders, the folder that holds them.
+
+Putting the parts of a book in order, or sending a repeated part to the Trash, needs `--order tracks` (by track number) or `--order names` (by file name). Without it the faults are reported and nothing is renamed. `bookmend unmend <folder>` puts the old names back.
 
 ### Re-encoding
 
 Re-encoding loses quality, so it runs only with `--allow-reencode` (alone, or named in `--only reencode`). Without it, mixed formats are reported and nothing is changed.
 
 - A single file whose parts are not all one format is re-encoded whole.
-- A book in parts (a folder) whose parts are not all one format has only the parts that differ re-encoded, to the format most of the book is in (AAC-LC at the sample rate, channels and bit rate of a part in that format). The other parts are not touched. MP3 parts are not re-encoded, and are reported.
+- A book in parts whose parts are not all one format has only the parts that differ re-encoded, to the format most of the book is in (AAC-LC at the sample rate, channels and bit rate of a part in that format). The other parts are not touched. MP3 parts are not re-encoded, and are reported.
 
-Each original is kept beside its file as `<name>.before-bookmend.<ext>`, and there is no undo file. `unmend` tells you where the original is and changes nothing.
+Each original is kept beside its file as `<name>.before-bookmend.<ext>`, and there is no undo file. `unmend` puts the original back in place of the re-encoded file; the parts of a book renamed in the same mend get their old names back too.
 
 ### Output and exit codes
 
-Plain output is one line per finding, `<path>: <sentence>`, and one line per mend or refusal. `--json` prints an array of `{ "file", "findings", "mended", "refused" }` and nothing else on standard output; each finding has `fault`, `detail`, `spans` and `severity`.
+Plain output is one line per finding, `<path>: <sentence>`, and one line per mend or refusal. `--json` prints an array of `{ "file", "findings", "mended", "refused" }` and nothing else on standard output; each finding has `fault`, `detail`, `spans` and `severity`. The entry for a book in parts also has `files`, its parts in play order, each a path from the book's folder.
 
 | Exit | Meaning |
 | --- | --- |

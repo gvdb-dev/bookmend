@@ -207,14 +207,18 @@ public enum Parts {
 
     /// The checks on the audio files directly in the folder, as one book.
     public static func findings(in folder: URL) throws -> [Finding] {
-        try findings(for: Book(root: folder, files: files(in: folder)))
+        let book = Book(root: folder, files: try files(in: folder))
+        if unfinishedMend(of: book) {
+            return [Finding(fault: .notHandled, detail: "a mend of this folder did not finish; run unmend", spans: [])]
+        }
+        return try findings(for: book)
     }
 
     /// Mixed formats, missing and repeated parts, and parts out of order in one book. Files are
     /// named by their path relative to the book's folder.
     public static func findings(for book: Book) throws -> [Finding] {
         if unfinishedMend(of: book) {
-            return [Finding(fault: .notHandled, detail: "a mend of this folder did not finish; run unmend", spans: [])]
+            return [Finding(fault: .notHandled, detail: "a mend of this book did not finish; run unmend", spans: [])]
         }
         let (_, paths) = try layout(of: book)
         var parts: [Part] = []

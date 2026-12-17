@@ -1,3 +1,4 @@
+import BookMend
 import Foundation
 
 /// A file or folder named by the user, or found inside a folder they named.
@@ -11,17 +12,26 @@ struct Walk {
     var files: [Item] = []
     /// Every folder visited, the ones given and the ones inside them.
     var folders: [Item] = []
-    /// Folders that directly hold more than one audio file.
-    var books: [Item] = []
+    /// Each folder's display path, by its real path.
+    var folderNames: [String: String] = [:]
+    /// The books in parts found under the folders given, as `Library` sorts them, each once.
+    var books: [Book] = []
     /// A path that could not be read, and why.
     var problems: [(path: String, reason: String)] = []
     /// Files and folders already taken, by their real path, so none is done twice.
     var seen: Set<String> = []
 
     mutating func isNew(_ url: URL) -> Bool {
-        seen.insert(url.standardizedFileURL.resolvingSymlinksInPath().path).inserted
+        seen.insert(realPath(url)).inserted
+    }
+
+    /// A book's name: the path of its folder as the user would write it.
+    func display(_ book: Book) -> String {
+        folderNames[realPath(book.root)] ?? book.root.path
     }
 }
+
+private func realPath(_ url: URL) -> String { url.standardizedFileURL.resolvingSymlinksInPath().path }
 
 private let audioExtensions: Set<String> = ["m4b", "m4a", "mp3"]
 
@@ -31,9 +41,11 @@ func isAudioName(_ name: String) -> Bool {
 }
 
 /// Files named are taken as they are (a wrong kind is a problem); folders are walked, hidden
-/// files left out, subfolders included.
-func walk(_ paths: [String]) -> Walk {
+/// files left out, subfolders included, and `Library` sorts each folder's files into books
+/// unless `books` is false.
+func walk(_ paths: [String], books: Bool = true) -> Walk {
     var result = Walk()
+    var bookKeys: Set<String> = []
     let fm = FileManager.default
     for path in paths {
         var isDirectory: ObjCBool = false
@@ -44,6 +56,11 @@ func walk(_ paths: [String]) -> Walk {
         let url = URL(fileURLWithPath: path)
         if isDirectory.boolValue {
             walkFolder(url, display: path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path, into: &result)
+            // The walk above has said what could not be read; a book named twice is taken once.
+            for book in books ? Library.books(at: url).books : [] where book.isParts {
+                let key = ([realPath(book.root)] + book.files.map(realPath).sorted()).joined(separator: "\n")
+                if bookKeys.insert(key).inserted { result.books.append(book) }
+            }
         } else if isAudioName((path as NSString).lastPathComponent) {
             if result.isNew(url) { result.files.append(Item(url: url, display: path)) }
         } else {
@@ -66,7 +83,7 @@ private func walkFolder(_ folder: URL, display: String, into result: inout Walk)
         return
     }
     result.folders.append(Item(url: folder, display: display))
-    var audio = 0
+    result.folderNames[realPath(folder)] = display
     for url in entries.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
         let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
         let name = url.lastPathComponent
@@ -76,8 +93,6 @@ private func walkFolder(_ folder: URL, display: String, into result: inout Walk)
             walkFolder(url, display: shown, into: &result)
         } else if values?.isRegularFile == true, isAudioName(name), result.isNew(url) {
             result.files.append(Item(url: url, display: shown))
-            audio += 1
         }
     }
-    if audio > 1 { result.books.append(Item(url: folder, display: display)) }
 }

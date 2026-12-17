@@ -72,7 +72,7 @@ private func undoURL(_ url: URL) -> URL {
     #expect(r.code == 2)
     #expect(r.out.isEmpty)
     #expect(r.err.contains("--frobnicate"))
-    #expect(run(["--version"]).out == "bookmend 0.1.0\n")
+    #expect(run(["--version"]).out == "bookmend 0.2.0\n")
     #expect(run(["--help"]).code == 0)
 }
 
@@ -262,7 +262,7 @@ private func undoURL(_ url: URL) -> URL {
         p.waitUntilExit()
         return (p.terminationStatus, String(decoding: data, as: UTF8.self))
     }
-    #expect(try exec(["--version"]) == (0, "bookmend 0.1.0\n"))
+    #expect(try exec(["--version"]) == (0, "bookmend 0.2.0\n"))
     #expect(try exec(["listen", url.path]).0 == 1)
     #expect(try exec(["mend", url.path]).0 == 0)
     let undoBytes = try Data(contentsOf: undoURL(url))
@@ -484,4 +484,117 @@ private func unfinishedMend(in folder: URL) throws -> (url: URL, original: Data)
     #expect(r.lines == ["\(url.path): removed an undo file from a mend that never finished"])
     #expect(!FileManager.default.fileExists(atPath: undoURL(url).path))
     #expect(try Data(contentsOf: url) == original)
+}
+
+// MARK: Book by book
+
+@Test func versionIs020() throws {
+    let r = run(["--version"])
+    #expect(r.code == 0)
+    #expect(r.out == "bookmend 0.2.0\n")
+}
+
+@Test func checkOfLooseLibraryReportsNoParts() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // Three books of one file each, each with its own album, one in another format.
+    for (name, album, rate, channels) in [("a.m4b", "Emma", 44100.0, 2), ("b.m4b", "Persuasion", 22050.0, 1), ("c.m4b", "Sanditon", 44100.0, 2)] {
+        let url = dir.appendingPathComponent(name)
+        try Fixtures.makeAAC(at: url, seconds: 3, sampleRate: rate, channels: channels)
+        try Fixtures.setMP4Album(url, album)
+    }
+    let r = run(["check", dir.path, "--json"])
+    #expect(r.code == 0)
+    let reports = try JSONDecoder().decode([FileReport].self, from: Data(r.out.utf8))
+    #expect(reports.map(\.file) == ["a.m4b", "b.m4b", "c.m4b"].map { dir.appendingPathComponent($0).path })
+    let faults = reports.flatMap(\.findings).map(\.fault)
+    #expect(!faults.contains(.partsOrder) && !faults.contains(.mixedFormats))
+}
+
+@Test func checkOfDiscBookIsOneBook() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let dracula = dir.appendingPathComponent("Dracula")
+    for disc in ["CD1", "CD2"] {
+        let folder = dracula.appendingPathComponent(disc)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in ["01.m4a", "02.m4a"] { try Fixtures.makeAAC(at: folder.appendingPathComponent(name), seconds: 2) }
+    }
+    let r = run(["check", dir.path, "--json"])
+    let reports = try JSONDecoder().decode([FileReport].self, from: Data(r.out.utf8))
+    let books = reports.filter { $0.files != nil }
+    #expect(books.map(\.file) == [dracula.path])
+    #expect(books.first?.files == ["CD1/01.m4a", "CD1/02.m4a", "CD2/01.m4a", "CD2/02.m4a"])
+    #expect(!reports.contains { $0.file.hasSuffix("CD1") || $0.file.hasSuffix("CD2") })
+    // The files of a single-file check carry no list of parts.
+    let parsed = try #require(try JSONSerialization.jsonObject(with: Data(r.out.utf8)) as? [[String: Any]])
+    #expect(parsed.filter { $0["files"] != nil }.count == 1)
+}
+
+@Test func unmendReadsOldJournal() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let book = dir.appendingPathComponent("Book")
+    try FileManager.default.createDirectory(at: book, withIntermediateDirectories: true)
+    for (name, track) in [("a.m4a", 2), ("b.m4a", 1)] {
+        let url = book.appendingPathComponent(name)
+        try Fixtures.makeAAC(at: url, seconds: 2 + Double(track))
+        try Fixtures.setMP4TrackNumbers(url, track: track, total: 2)
+    }
+    // 0.1.0 wrote its journal as .bookmend-parts-undo.json in the folder.
+    _ = try Mender.mendParts(in: book, order: .tracks, dryRun: false)
+    let journal = book.appendingPathComponent(".bookmend-parts-undo.json")
+    #expect(FileManager.default.fileExists(atPath: journal.path))
+    let r = run(["unmend", dir.path])
+    #expect(r.code == 0)
+    #expect(r.lines.contains("\(book.path): the parts are back under their old names"))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: book.path).sorted() == ["a.m4a", "b.m4a"])
+}
+
+@Test func unmendPutsBackReencode() async throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let odd = dir.appendingPathComponent("02.m4a")
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("01.m4a"), seconds: 6)
+    try Fixtures.makeAAC(at: odd, seconds: 3, sampleRate: 22050, channels: 1)
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("03.m4a"), seconds: 7)
+    let oddBytes = try Data(contentsOf: odd)
+    let kept = dir.appendingPathComponent("02.before-bookmend.m4a")
+
+    #expect(await runOffPool(["mend", dir.path, "--allow-reencode"]).code == 0)
+    #expect(try Data(contentsOf: odd) != oddBytes)
+    let back = run(["unmend", dir.path])
+    #expect(back.code == 0)
+    #expect(back.lines.contains("\(odd.path): put back the original from before the re-encode"))
+    #expect(try Data(contentsOf: odd) == oddBytes)
+    #expect(!FileManager.default.fileExists(atPath: kept.path))
+
+    // Named on its own, the same; with nothing kept, there is nothing to undo.
+    #expect(await runOffPool(["mend", dir.path, "--allow-reencode"]).code == 0)
+    #expect(run(["unmend", odd.path]).code == 0)
+    #expect(try Data(contentsOf: odd) == oddBytes)
+    let again = run(["unmend", odd.path, "--json"])
+    #expect(again.code == 0)
+    let reports = try JSONDecoder().decode([UnmendReport].self, from: Data(again.out.utf8))
+    #expect(reports == [UnmendReport(file: odd.path, unmended: false, note: "nothing to undo")])
+}
+
+@Test func unmendPutsBackRenamesAndReencodeTogether() async throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let names = ["a.m4a", "b.m4a", "c.m4a"]
+    var before: [String: Data] = [:]
+    for (name, track, rate, channels) in [("a.m4a", 2, 44100.0, 2), ("b.m4a", 1, 22050.0, 1), ("c.m4a", 3, 44100.0, 2)] {
+        let url = dir.appendingPathComponent(name)
+        try Fixtures.makeAAC(at: url, seconds: 3 + Double(track), sampleRate: rate, channels: channels)
+        try Fixtures.setMP4TrackNumbers(url, track: track, total: 3)
+        before[name] = try Data(contentsOf: url)
+    }
+    let done = await runOffPool(["mend", dir.path, "--order", "tracks", "--allow-reencode"])
+    #expect(done.code == 0)
+    #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("1 - b.before-bookmend.m4a").path))
+    let back = run(["unmend", dir.path])
+    #expect(back.code == 0)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == names)
+    for name in names { #expect(try Data(contentsOf: dir.appendingPathComponent(name)) == before[name]) }
 }

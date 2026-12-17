@@ -1,43 +1,48 @@
 import BookMend
 import Foundation
 
-let versionText = "bookmend 0.1.0\n"
+let versionText = "bookmend 0.2.0\n"
 
 let unfinishedMendText = "removed an undo file from a mend that never finished"
 
 let helpText = """
 usage:
-  bookmend check  <files or folders>...    quick check (and the parts of a book, for a folder)
+  bookmend check  <files or folders>...    quick check (and the parts of each book in parts)
   bookmend listen <files or folders>...    listen through every packet to find damaged sound
   bookmend mend   <files or folders>... [--only silence,index,length,chapters,parts,reencode]
                   [--order tracks|names] [--allow-reencode] [--dry-run]
-  bookmend unmend <files or folders>...    put files back from their undo files
+  bookmend unmend <files or folders>...    put files back as they were before a mend
 
 common options:
   --json           print the result as JSON and nothing else
   -h, --help       print this help
   --version        print the version
 
-Folders are searched for .m4b, .m4a and .mp3 files. A folder that directly holds more than
-one is a book in parts.
+Folders are searched, subfolders included, for .m4b, .m4a and .mp3 files, which are sorted
+into books. Files in one folder are one book when they share an album tag, have the same
+name apart from numbers, or have track numbers; disc folders (CD1, CD2) are one book. A
+file with chapters is always a book of its own.
 
 Exit codes: 0 nothing found (or everything asked for was mended), 1 faults found or
 something not mended, 2 a usage error or a file that cannot be read.
 
 """
 
-/// What `--json` prints for each file or book folder.
+/// What `--json` prints for each file or book in parts.
 struct FileReport: Codable, Equatable {
     var file: String
     var findings: [Finding]
     var mended: [Fault]
     var refused: [Refusal]
+    /// For a book in parts, its files in play order, relative to its folder. Nil for a single file.
+    var files: [String]?
 
-    init(file: String, findings: [Finding] = [], mended: [Fault] = [], refused: [Refusal] = []) {
+    init(file: String, findings: [Finding] = [], mended: [Fault] = [], refused: [Refusal] = [], files: [String]? = nil) {
         self.file = file
         self.findings = findings
         self.mended = mended
         self.refused = refused
+        self.files = files
     }
 }
 

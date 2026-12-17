@@ -207,7 +207,7 @@ func interruptedDiscBookMendIsFoundAndPutBack(stage: PartsStage) throws {
     #expect(Mender.existingPartsJournal(for: relisted) != nil)
     #expect(throws: PartsError.undoFirst) { try Mender.mendParts(of: relisted, order: .names, dryRun: false) }
     #expect(try Parts.findings(for: relisted)
-        == [Finding(fault: .notHandled, detail: "a mend of this folder did not finish; run unmend", spans: [])])
+        == [Finding(fault: .notHandled, detail: "a mend of this book did not finish; run unmend", spans: [])])
     try Mender.unmendParts(of: relisted)
     #expect(try contents(dir) == before)
 }
