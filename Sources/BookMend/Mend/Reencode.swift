@@ -140,6 +140,31 @@ public enum Reencode {
         if renamed != 0 { throw undo("the new file could not take the original's name (\(posix(renamed)))") }
     }
 
+    /// Why a re-encode could not be put back. Nothing was changed.
+    public enum RevertError: Error, Equatable, LocalizedError {
+        /// The kept original is not there; the path looked at.
+        case noOriginal(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .noOriginal(let path): "The original was not found at \(path), so nothing was changed."
+            }
+        }
+    }
+
+    /// Puts the kept original back at `url` with one `rename(2)`, which removes the
+    /// re-encoded file. Throws `RevertError.noOriginal` when the kept original is missing, and
+    /// a `POSIXError` if the rename fails; either way nothing is changed.
+    public static func revert(_ url: URL) throws {
+        let kept = keptURL(for: url)
+        var info = stat()
+        guard lstat(kept.path, &info) == 0 else { throw RevertError.noOriginal(kept.path) }
+        guard Darwin.rename(kept.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        SafeUpdate.flushFolder(url.deletingLastPathComponent())
+    }
+
     /// The whole `ftyp` box of a file.
     private static func fileType(of url: URL) throws -> Data {
         let f = try MappedFile(url)

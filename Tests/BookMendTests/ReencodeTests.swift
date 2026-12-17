@@ -497,3 +497,32 @@ private final class Events: @unchecked Sendable {
     #expect(try Data(contentsOf: url) == original)
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["book.m4b"])
 }
+
+@Test func revertPutsTheOriginalBack() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 10, sampleRate: 22050, channels: 1)
+    let before = try SafeUpdate.sha256(of: url)
+
+    let kept = try await offPool { try Reencode.reencode(url, to: AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)) }
+    #expect(try SafeUpdate.sha256(of: url) != before)
+
+    try Reencode.revert(url)
+    #expect(try SafeUpdate.sha256(of: url) == before)
+    #expect(!FileManager.default.fileExists(atPath: kept.path))
+    #expect(try hidden(in: dir).isEmpty)
+}
+
+@Test func revertWithoutOriginalRefuses() async throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("book.m4b")
+    try Fixtures.makeAAC(at: url, seconds: 10, sampleRate: 22050, channels: 1)
+    let kept = try await offPool { try Reencode.reencode(url, to: AudioTarget(sampleRate: 44100, channels: 2, bitRate: 128_000)) }
+    try FileManager.default.removeItem(at: kept)
+    let now = try SafeUpdate.sha256(of: url)
+
+    #expect(throws: Reencode.RevertError.noOriginal(kept.path)) { try Reencode.revert(url) }
+    #expect(try SafeUpdate.sha256(of: url) == now)
+}
