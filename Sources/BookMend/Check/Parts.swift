@@ -5,9 +5,11 @@ public enum PartOrder: String, Sendable {
     case tracks, names
 }
 
-/// One audio file in a book's folder, with what the part checks need to know about it.
+/// One audio file of a book, with what the part checks need to know about it.
 struct Part {
     let url: URL
+    /// The path relative to the book's folder: just the name, or `CD1/01.mp3` for a disc book.
+    let path: String
     var name: String { url.lastPathComponent }
     let format: Format
     /// Seconds of sound.
@@ -88,7 +90,40 @@ public enum Parts {
         return (f, ranges)
     }
 
-    static func load(_ url: URL) throws -> Part {
+    /// The folder a book's paths are relative to (its root, or the folder that holds a
+    /// one-file book), and the path of each file. Throws for a file outside that folder.
+    static func layout(of book: Book) throws -> (folder: URL, paths: [String]) {
+        let folder = folder(of: book)
+        let paths = try book.files.map { file in
+            guard let path = relativePath(file, in: folder) else {
+                throw PartsError.failed("Nothing was changed: \(file.path) is not inside the book's folder \(folder.path).")
+            }
+            return path
+        }
+        return (folder, paths)
+    }
+
+    /// The book's root when it is a folder, else the folder that holds it.
+    static func folder(of book: Book) -> URL {
+        var isFolder: ObjCBool = false
+        let rootIsFolder = FileManager.default.fileExists(atPath: book.root.path, isDirectory: &isFolder) && isFolder.boolValue
+        return rootIsFolder ? book.root : book.root.deletingLastPathComponent()
+    }
+
+    /// The file's path below the folder, nil when it is not below it.
+    /// Links are resolved when the paths as given do not match (`/var` and `/private/var`).
+    static func relativePath(_ file: URL, in folder: URL) -> String? {
+        func below(_ file: URL, _ folder: URL) -> String? {
+            let base = folder.pathComponents, parts = file.pathComponents
+            guard parts.count > base.count, Array(parts.prefix(base.count)) == base else { return nil }
+            return parts.dropFirst(base.count).joined(separator: "/")
+        }
+        return below(file.standardizedFileURL, folder.standardizedFileURL)
+            ?? below(file.resolvingSymlinksInPath(), folder.resolvingSymlinksInPath())
+    }
+
+    /// A part at `path` in a disc folder with no disc number in its tags takes the folder's.
+    static func load(_ url: URL, path: String? = nil) throws -> Part {
         let (_, ranges) = try soundRanges(url)
         let bytes = ranges.reduce(0) { $0 + $1.count }
         let format: Part.Format
@@ -103,7 +138,11 @@ public enum Parts {
             format = Part.Format(codec: codec, sampleRate: mp4.config?.sampleRate ?? 0, channels: mp4.config?.channels ?? 0)
             duration = mp4.soundDuration
         }
-        return Part(url: url, format: format, duration: duration, number: TrackNumbers.read(url), soundBytes: bytes)
+        let path = path ?? url.lastPathComponent
+        var number = TrackNumbers.read(url)
+        let folder = (path as NSString).deletingLastPathComponent
+        if number.disc == nil, !folder.isEmpty { number.disc = Grouping.discNumber((folder as NSString).lastPathComponent) }
+        return Part(url: url, path: path, format: format, duration: duration, number: number, soundBytes: bytes)
     }
 
     /// SHA-256 of the sound alone: the `mdat` bodies of an MP4 file, or the frames of an MP3
@@ -128,48 +167,56 @@ public enum Parts {
             var byHash: [String: [Part]] = [:]
             for p in group {  // natural order is kept
                 do { byHash[try soundHash(p.url), default: []].append(p) } catch {
-                    throw PartsError.unreadable(p.name, Mender.reason(error))
+                    throw PartsError.unreadable(p.path, Mender.reason(error))
                 }
             }
             for (_, same) in byHash where same.count > 1 {
                 let kept = same.first { !hasCopySuffix($0.name) } ?? same[0]
-                for p in same where p.name != kept.name { out.append((p, kept)) }
+                for p in same where p.path != kept.path { out.append((p, kept)) }
             }
         }
-        return out.sorted { naturalLess($0.0.name, $1.0.name) }
+        // In the book's order.
+        let index = Dictionary(uniqueKeysWithValues: parts.enumerated().map { ($1.path, $0) })
+        return out.sorted { index[$0.0.path]! < index[$1.0.path]! }
     }
 
-    /// True when a mend of the folder stopped part way: its undo file is there and a part still
+    /// True when a mend of the book stopped part way: its undo file is there and a part still
     /// has a temporary name (or the undo file cannot be read).
-    static func unfinishedMend(in folder: URL) -> Bool {
-        let fm = FileManager.default
-        let file = folder.appendingPathComponent(Mender.partsUndoName)
-        guard fm.fileExists(atPath: file.path) else { return false }
-        guard let data = try? Data(contentsOf: file),
-              let record = try? JSONDecoder().decode(PartsUndoFile.self, from: data) else { return true }
-        return record.renames.contains { fm.fileExists(atPath: folder.appendingPathComponent($0.temp).path) }
+    static func unfinishedMend(of book: Book) -> Bool {
+        guard let file = Mender.existingPartsJournal(for: book) else { return false }
+        guard let record = try? Mender.readJournal(file) else { return true }
+        let folder = file.deletingLastPathComponent()
+        return record.renames.contains { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0.temp).path) }
     }
 
+    /// The checks on the audio files directly in the folder, as one book.
     public static func findings(in folder: URL) throws -> [Finding] {
-        if unfinishedMend(in: folder) {
+        try findings(for: Book(root: folder, files: files(in: folder)))
+    }
+
+    /// Mixed formats, missing and repeated parts, and parts out of order in one book. Files are
+    /// named by their path relative to the book's folder.
+    public static func findings(for book: Book) throws -> [Finding] {
+        if unfinishedMend(of: book) {
             return [Finding(fault: .notHandled, detail: "a mend of this folder did not finish; run unmend", spans: [])]
         }
+        let (_, paths) = try layout(of: book)
         var parts: [Part] = []
         var unreadable: [Finding] = []
-        for url in try files(in: folder) {
-            do { parts.append(try load(url)) } catch {
-                unreadable.append(Finding(fault: .notHandled, detail: "\(url.lastPathComponent) cannot be read (\(error)).", spans: []))
+        for (url, path) in zip(book.files, paths) {
+            do { parts.append(try load(url, path: path)) } catch {
+                unreadable.append(Finding(fault: .notHandled, detail: "\(path) cannot be read (\(error)).", spans: []))
             }
         }
         var out: [Finding] = []
         if let f = mixedFormats(parts) { out.append(f) }
         let dups = try duplicates(parts)
-        let extras = Set(dups.map(\.extra.name))
-        if let f = missing(parts.filter { !extras.contains($0.name) }) { out.append(f) }
+        let extras = Set(dups.map(\.extra.path))
+        if let f = missing(parts.filter { !extras.contains($0.path) }) { out.append(f) }
         out += dups.map {
-            Finding(fault: .partDuplicated, detail: "\($0.extra.name) has the same sound as \($0.kept.name).", spans: [])
+            Finding(fault: .partDuplicated, detail: "\($0.extra.path) has the same sound as \($0.kept.path).", spans: [])
         }
-        if let f = order(parts.filter { !extras.contains($0.name) }) { out.append(f) }
+        if let f = order(parts.filter { !extras.contains($0.path) }) { out.append(f) }
         return out + unreadable
     }
 
@@ -187,7 +234,7 @@ public enum Parts {
     private static func mixedFormats(_ parts: [Part]) -> Finding? {
         guard let book = mainFormat(parts) else { return nil }
         let odd = parts.filter { $0.format != book }
-        let list = odd.map { "\($0.name) (\($0.format.text))" }.joined(separator: ", ")
+        let list = odd.map { "\($0.path) (\($0.format.text))" }.joined(separator: ", ")
         return Finding(fault: .mixedFormats, detail: "Most of the book is \(book.text); \(list) differ.", spans: [])
     }
 
@@ -218,7 +265,7 @@ public enum Parts {
     }
 
     private static func firstDifference(_ a: [Part], _ b: [Part]) -> (Part, Part)? {
-        zip(a, b).first { $0.name != $1.name }
+        zip(a, b).first { $0.path != $1.path }
     }
 
     private static func order(_ parts: [Part]) -> Finding? {
@@ -226,10 +273,17 @@ public enum Parts {
         let natural = parts
         var reasons: [String] = []
 
-        // Plain sorting of names against natural sorting.
-        let plain = parts.sorted { plainLess($0.name, $1.name) }
+        // Plain sorting of names against natural sorting, within each folder: a mend renames
+        // parts but not folders.
+        func folder(_ p: Part) -> String { (p.path as NSString).deletingLastPathComponent }
+        var folderIndex: [String: Int] = [:]
+        for p in parts where folderIndex[folder(p)] == nil { folderIndex[folder(p)] = folderIndex.count }
+        let plain = parts.sorted { a, b in
+            let fa = folderIndex[folder(a)]!, fb = folderIndex[folder(b)]!
+            return fa != fb ? fa < fb : plainLess(a.name, b.name)
+        }
         if let (p, n) = firstDifference(plain, natural) {
-            reasons.append("Sorted plainly, \"\(p.name)\" comes where \"\(n.name)\" should.")
+            reasons.append("Sorted plainly, \"\(p.path)\" comes where \"\(n.path)\" should.")
         }
 
         // Track numbers against the natural order of names, when every part has one.
@@ -240,14 +294,14 @@ public enum Parts {
                 return ka < kb
             }.map(\.element)
             if let (t, n) = firstDifference(byNumber, natural) {
-                reasons.append("By track number \"\(t.name)\" comes where \"\(n.name)\" does by name.")
+                reasons.append("By track number \"\(t.path)\" comes where \"\(n.path)\" does by name.")
             }
         }
 
         // Track numbers that start over with no disc number to say why.
         let noDisc = parts.filter { $0.number.disc == nil && $0.number.track != nil }
         for (a, b) in zip(noDisc, noDisc.dropFirst()) where b.number.track! <= a.number.track! {
-            reasons.append("Track numbers start over at \"\(b.name)\" with no disc number.")
+            reasons.append("Track numbers start over at \"\(b.path)\" with no disc number.")
             break
         }
         return reasons.isEmpty ? nil : Finding(fault: .partsOrder, detail: reasons.joined(separator: " "), spans: [])

@@ -1,9 +1,10 @@
+import CryptoKit
 import Foundation
 
 public struct PartsOutcome {
-    /// The renames done (or planned), old name and new name.
+    /// The renames done (or planned), old path and new path, relative to the book's folder.
     public var renames: [(from: String, to: String)]
-    /// Names of the duplicate files sent (or to be sent) to the Trash.
+    /// Paths of the duplicate files sent (or to be sent) to the Trash, relative to the book's folder.
     public var trashed: [String]
     /// The undo file written; nil for a dry run, or when nothing was changed.
     public var undoFile: URL?
@@ -53,8 +54,10 @@ public enum PartsError: Error, Equatable, LocalizedError {
     }
 }
 
-/// The journal in `.bookmend-parts-undo.json`. It is written before the first change and says
-/// where every file can be: the undo works from any point, even after an interruption.
+/// The journal of a parts mend, `.bookmend-parts-undo.json` for a folder or
+/// `.bookmend-parts-undo.<key>.json` for a book. It is written before the first change and says
+/// where every file can be: the undo works from any point, even after an interruption. Paths
+/// are relative to the journal's folder (version 2 has bare names, which read the same way).
 struct PartsUndoFile: Codable, Equatable {
     struct Rename: Codable, Equatable {
         var from: String; var temp: String; var to: String
@@ -74,13 +77,38 @@ struct PartsUndoFile: Codable, Equatable {
     /// planned: nothing moved. toTemp: files are at their old or temporary names.
     /// toFinal: files are at their temporary or final names.
     enum Phase: String, Codable { case planned, toTemp, toFinal }
-    var version = 2
+    var version = 3
     /// The id in this mend's temporary names, `<name> (bookmend <id>).<ext>`. They are visible, so
     /// no failure can leave a part hidden.
     var tempID: String
     var phase: Phase
     var renames: [Rename]
     var trashed: [Trashed]
+
+    /// Where the journal's parts can be now, lowercased: old names until they move, then
+    /// temporary names, then final names.
+    var paths: Set<String> {
+        var out: Set<String> = []
+        for r in renames {
+            switch phase {
+            case .planned: out.insert(r.from.lowercased())
+            case .toTemp: out.formUnion([r.from.lowercased(), r.temp.lowercased()])
+            case .toFinal: out.formUnion([r.temp.lowercased(), r.to.lowercased()])
+            }
+        }
+        return out
+    }
+
+    /// True when every path stays inside the journal's folder and no rename leaves its own folder.
+    var isSafe: Bool {
+        func safe(_ p: String) -> Bool {
+            !p.hasPrefix("/") && !p.split(separator: "/", omittingEmptySubsequences: false).contains { $0.isEmpty || $0 == "." || $0 == ".." }
+        }
+        func folder(_ p: String) -> String { (p as NSString).deletingLastPathComponent }
+        return renames.allSatisfy { r in
+            [r.from, r.temp, r.to].allSatisfy(safe) && folder(r.temp) == folder(r.from) && folder(r.to) == folder(r.from)
+        } && trashed.allSatisfy { safe($0.name) }
+    }
 }
 
 /// Points in a mend where a test can fail it or stop it.
@@ -96,31 +124,90 @@ extension Mender {
     /// The undo file a mend of one file writes beside it. It follows the file when it is renamed.
     static let sidecarSuffix = ".bookmend-undo.json"
 
-    /// Puts the parts of a book in order by renaming them `NN - name`, and sends the extra
-    /// copies of parts that appear twice to the Trash. Missing parts and mixed formats are not
-    /// mended. Writes `.bookmend-parts-undo.json` first and keeps it up to date, and
-    /// `unmendParts` reads it. Refuses when an undo file is already there, or when a final name
-    /// is taken by a file that is not a part.
+    /// The journal a mend of this book writes: `<root>/.bookmend-parts-undo.<key>.json`, key = the
+    /// first 12 hex digits of SHA-256 of the book's sorted relative paths before the mend.
+    public static func newPartsJournal(for book: Book) -> URL {
+        let digest = SHA256.hash(data: Data(book.relativePaths.sorted().joined(separator: "\n").utf8))
+        let key = digest.map { String(format: "%02x", $0) }.joined().prefix(12)
+        return Parts.folder(of: book).appendingPathComponent(".bookmend-parts-undo.\(key).json")
+    }
+
+    /// Every parts journal in a folder, 0.1.0's `.bookmend-parts-undo.json` included.
+    public static func partsJournals(in folder: URL) -> [URL] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return names.filter {
+            $0 == partsUndoName || $0.range(of: #"^\.bookmend-parts-undo\.[0-9a-f]{12}\.json$"#, options: .regularExpression) != nil
+        }.sorted().map { folder.appendingPathComponent($0) }
+    }
+
+    /// The journal of an earlier mend of this book, if any: one in the book's folder, or in a
+    /// folder of its files, that says one of its parts can be where a file of the book is now.
+    /// A journal that cannot be read counts, so nothing is mended over it. Used by
+    /// `unmendParts(of:)` and to refuse a second mend, since renames change the paths.
+    public static func existingPartsJournal(for book: Book) -> URL? {
+        var folders = [Parts.folder(of: book)]
+        for file in book.files {
+            let folder = file.deletingLastPathComponent()
+            if !folders.contains(where: { $0.standardizedFileURL == folder.standardizedFileURL }) { folders.append(folder) }
+        }
+        for folder in folders {
+            let mine = Set(book.files.compactMap { Parts.relativePath($0, in: folder)?.lowercased() })
+            for journal in partsJournals(in: folder) {
+                guard let record = try? readJournal(journal) else { return journal }
+                if !record.paths.isDisjoint(with: mine) { return journal }
+            }
+        }
+        return nil
+    }
+
+    /// Puts the parts of the book in the folder in order, as `mendParts(of:order:dryRun:)` with
+    /// the audio files directly in the folder as the book. The journal is `.bookmend-parts-undo.json`.
     public static func mendParts(in folder: URL, order: PartOrder, dryRun: Bool) throws -> PartsOutcome {
         try mendParts(in: folder, order: order, dryRun: dryRun, hook: nil)
     }
 
     static func mendParts(in folder: URL, order: PartOrder, dryRun: Bool,
                           hook: ((PartsStage) throws -> Void)?) throws -> PartsOutcome {
-        let fm = FileManager.default
         let undoURL = folder.appendingPathComponent(partsUndoName)
-        if fm.fileExists(atPath: undoURL.path) { throw PartsError.undoFirst }
+        if FileManager.default.fileExists(atPath: undoURL.path) { throw PartsError.undoFirst }
+        return try mendParts(of: Book(root: folder, files: Parts.files(in: folder)), order: order, dryRun: dryRun,
+                             journal: undoURL, hook: hook)
+    }
+
+    /// Puts the parts of a book in order by renaming them `NN - name`, numbered across the
+    /// book, each in its own folder, and sends the extra copies of parts that appear twice to
+    /// the Trash. Files beside the book that are not its parts are not touched. Missing parts
+    /// and mixed formats are not mended. Writes `newPartsJournal(for:)` first and keeps it up
+    /// to date, and `unmendParts` reads it. Refuses when the book has a journal already, or
+    /// when a final name is taken by a file that is not a part.
+    public static func mendParts(of book: Book, order: PartOrder, dryRun: Bool) throws -> PartsOutcome {
+        try mendParts(of: book, order: order, dryRun: dryRun, journal: newPartsJournal(for: book), hook: nil)
+    }
+
+    static func mendParts(of book: Book, order: PartOrder, dryRun: Bool, journal undoURL: URL,
+                          hook: ((PartsStage) throws -> Void)?) throws -> PartsOutcome {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: undoURL.path) || existingPartsJournal(for: book) != nil { throw PartsError.undoFirst }
+        let (folder, paths) = try Parts.layout(of: book)
+        func url(_ path: String) -> URL { folder.appendingPathComponent(path) }
 
         var parts: [Part] = []
-        for url in try Parts.files(in: folder) {
-            do { parts.append(try Parts.load(url)) } catch {
-                throw PartsError.unreadable(url.lastPathComponent, Self.reason(error))
+        for (file, path) in zip(book.files, paths) {
+            do { parts.append(try Parts.load(file, path: path)) } catch {
+                throw PartsError.unreadable(path, Self.reason(error))
             }
         }
-        let extras: [String]
-        extras = try Parts.duplicates(parts).map(\.extra.name)
-        let kept = parts.filter { !extras.contains($0.name) }
+        let extras = try Parts.duplicates(parts).map(\.extra.path)
+        let kept = parts.filter { !extras.contains($0.path) }
         let ordered = try sorted(kept, by: order)
+
+        // A part is renamed in its own folder, so the order must keep the folders in the book's order.
+        var folderIndex: [String: Int] = [:]
+        for p in kept where folderIndex[folderOf(p.path)] == nil { folderIndex[folderOf(p.path)] = folderIndex.count }
+        for (a, b) in zip(ordered, ordered.dropFirst()) where folderIndex[folderOf(b.path)]! < folderIndex[folderOf(a.path)]! {
+            throw PartsError.failed("Nothing was changed: \"\(b.path)\" comes after \"\(a.path)\" in this order, "
+                + "and a mend does not move parts between folders. Use name order instead.")
+        }
 
         let digits = String(ordered.count).count
         var renames: [(from: String, to: String)] = []
@@ -129,16 +216,19 @@ extension Mender {
             let stem = String(part.name.dropLast(ext.isEmpty ? 0 : ext.count + 1))
             let number = String(i + 1).leftPad(to: digits)
             let new = "\(number) - \(restOfName(stem))" + (ext.isEmpty ? "" : "." + ext)
-            if new != part.name { renames.append((part.name, new)) }
+            if new != part.name { renames.append((part.path, join(folderOf(part.path), new))) }
         }
 
         // A final name may only be taken by a part (it is renamed too, or is a copy that goes).
-        let partNames = Set(parts.map { $0.name.lowercased() })
-        let sidecarNames = Set(parts.map { ($0.name + sidecarSuffix).lowercased() })
-        let everything = try fm.contentsOfDirectory(atPath: folder.path)
-        let others = Set(everything.filter { !partNames.contains($0.lowercased()) && !sidecarNames.contains($0.lowercased()) }
+        let partPaths = Set(parts.map { $0.path.lowercased() })
+        let sidecarPaths = Set(parts.map { ($0.path + sidecarSuffix).lowercased() })
+        var everything: [String] = []  // what the folders of the parts hold
+        for sub in Set(parts.map { folderOf($0.path) }) {
+            everything += try fm.contentsOfDirectory(atPath: (sub.isEmpty ? folder : url(sub)).path).map { join(sub, $0) }
+        }
+        let others = Set(everything.filter { !partPaths.contains($0.lowercased()) && !sidecarPaths.contains($0.lowercased()) }
             .map { $0.lowercased() })
-        func hasSidecar(_ name: String) -> Bool { fm.fileExists(atPath: folder.appendingPathComponent(name + sidecarSuffix).path) }
+        func hasSidecar(_ path: String) -> Bool { fm.fileExists(atPath: url(path + sidecarSuffix).path) }
         for r in renames where others.contains(r.to.lowercased()) { throw PartsError.nameTaken(r.to) }
         // A part's undo file moves with it, so its new name must be free too.
         for r in renames where hasSidecar(r.from) && others.contains((r.to + sidecarSuffix).lowercased()) {
@@ -149,10 +239,11 @@ extension Mender {
         if renames.isEmpty && extras.isEmpty { return PartsOutcome() }
 
         let taken = Set(everything.map { $0.lowercased() } + renames.map { $0.to.lowercased() })
-        func temp(_ name: String, _ id: String) -> String {
+        func temp(_ path: String, _ id: String) -> String {
+            let name = (path as NSString).lastPathComponent
             let ext = (name as NSString).pathExtension
             let stem = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
-            return "\(stem) (bookmend \(id))" + (ext.isEmpty ? "" : "." + ext)
+            return join(folderOf(path), "\(stem) (bookmend \(id))" + (ext.isEmpty ? "" : "." + ext))
         }
         let letters = Array("abcdefghijklmnopqrstuvwxyz0123456789")
         var id = ""
@@ -172,13 +263,13 @@ extension Mender {
             // Copies first (their names may be wanted), then the renames in two phases.
             for i in record.trashed.indices {
                 var result: NSURL?
-                try fm.trashItem(at: folder.appendingPathComponent(record.trashed[i].name), resultingItemURL: &result)
+                try fm.trashItem(at: url(record.trashed[i].name), resultingItemURL: &result)
                 record.trashed[i].trashURL = (result as URL?)?.absoluteString
                 if record.trashed[i].trashURL == nil { record.trashed[i].note = "moved to the Trash, location unknown" }
                 try write(record, to: undoURL)
                 if record.trashed[i].sidecar == true {
                     var side: NSURL?
-                    let source = folder.appendingPathComponent(record.trashed[i].name + sidecarSuffix)
+                    let source = url(record.trashed[i].name + sidecarSuffix)
                     if fm.fileExists(atPath: source.path) {
                         try fm.trashItem(at: source, resultingItemURL: &side)
                         record.trashed[i].sidecarTrashURL = (side as URL?)?.absoluteString
@@ -190,7 +281,7 @@ extension Mender {
             record.phase = .toTemp
             try write(record, to: undoURL)
             for r in record.renames {
-                try fm.moveItem(at: folder.appendingPathComponent(r.from), to: folder.appendingPathComponent(r.temp))
+                try fm.moveItem(at: url(r.from), to: url(r.temp))
                 try moveSidecar(r.sidecar, r.from, r.temp, in: folder)
             }
             try hook?(.afterPhase1)
@@ -198,8 +289,8 @@ extension Mender {
             try write(record, to: undoURL)
             for (i, r) in record.renames.enumerated() {
                 try hook?(.beforeFinal(i))
-                if fm.fileExists(atPath: folder.appendingPathComponent(r.to).path) { throw PartsError.nameTaken(r.to) }
-                try fm.moveItem(at: folder.appendingPathComponent(r.temp), to: folder.appendingPathComponent(r.to))
+                if fm.fileExists(atPath: url(r.to).path) { throw PartsError.nameTaken(r.to) }
+                try fm.moveItem(at: url(r.temp), to: url(r.to))
                 try moveSidecar(r.sidecar, r.temp, r.to, in: folder)
             }
         } catch let interrupted as PartsInterrupted {
@@ -231,22 +322,29 @@ extension Mender {
     /// As `unmendParts`, with a hook that runs after the names are checked and before anything
     /// moves. For tests of a name taken in between.
     static func unmendParts(in folder: URL, afterCheck: (() -> Void)?) throws -> [String] {
+        try unmendParts(journal: folder.appendingPathComponent(partsUndoName), afterCheck: afterCheck)
+    }
+
+    /// Puts back the earlier mend of this book, as `unmendParts(in:)` does, from the journal
+    /// `existingPartsJournal(for:)` finds.
+    @discardableResult
+    public static func unmendParts(of book: Book) throws -> [String] {
+        guard let journal = existingPartsJournal(for: book) else {
+            throw PartsError.failed("There is no undo file from an earlier mend of this book.")
+        }
+        return try unmendParts(journal: journal)
+    }
+
+    /// Puts back the mend a journal records, whatever book it was for.
+    @discardableResult
+    public static func unmendParts(journal: URL) throws -> [String] {
+        try unmendParts(journal: journal, afterCheck: nil)
+    }
+
+    static func unmendParts(journal undoURL: URL, afterCheck: (() -> Void)?) throws -> [String] {
         let fm = FileManager.default
-        let undoURL = folder.appendingPathComponent(partsUndoName)
-        struct Version: Decodable { var version: Int }
-        let record: PartsUndoFile
-        let data: Data
-        let version: Int
-        do {
-            data = try Data(contentsOf: undoURL)
-            version = try JSONDecoder().decode(Version.self, from: data).version
-        } catch {
-            throw PartsError.failed("There is no readable undo file in this folder.")
-        }
-        guard version == 2 else { throw PartsError.failed("This undo file is from another version of BookMend.") }
-        do { record = try JSONDecoder().decode(PartsUndoFile.self, from: data) } catch {
-            throw PartsError.failed("There is no readable undo file in this folder.")
-        }
+        let folder = undoURL.deletingLastPathComponent()
+        let record = try readJournal(undoURL)
         let back = restore(record, in: folder, afterCheck: afterCheck)
         if back.remaining.renames.isEmpty, back.remaining.trashed.isEmpty {
             try fm.removeItem(at: undoURL)
@@ -368,6 +466,30 @@ extension Mender {
         try fm.moveItem(at: source, to: target)
     }
 
+    /// A journal of version 2 or 3, its paths inside its folder.
+    static func readJournal(_ url: URL) throws -> PartsUndoFile {
+        struct Version: Decodable { var version: Int }
+        let data: Data
+        let version: Int
+        do {
+            data = try Data(contentsOf: url)
+            version = try JSONDecoder().decode(Version.self, from: data).version
+        } catch {
+            throw PartsError.failed("There is no readable undo file in this folder.")
+        }
+        guard version == 2 || version == 3 else { throw PartsError.failed("This undo file is from another version of BookMend.") }
+        let record: PartsUndoFile
+        do { record = try JSONDecoder().decode(PartsUndoFile.self, from: data) } catch {
+            throw PartsError.failed("There is no readable undo file in this folder.")
+        }
+        guard record.isSafe else { throw PartsError.failed("The undo file names a file outside its folder, so nothing was changed.") }
+        return record
+    }
+
+    private static func folderOf(_ path: String) -> String { (path as NSString).deletingLastPathComponent }
+
+    private static func join(_ folder: String, _ name: String) -> String { folder.isEmpty ? name : folder + "/" + name }
+
     private static func write(_ record: PartsUndoFile, to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -386,8 +508,8 @@ extension Mender {
         case .tracks:
             var seen: Set<[Int]> = []
             for p in parts {
-                guard let track = p.number.track else { throw PartsError.noTrackNumber(p.name) }
-                guard seen.insert([p.number.disc ?? 0, track]).inserted else { throw PartsError.trackNumbersRepeat(p.name) }
+                guard let track = p.number.track else { throw PartsError.noTrackNumber(p.path) }
+                guard seen.insert([p.number.disc ?? 0, track]).inserted else { throw PartsError.trackNumbersRepeat(p.path) }
             }
             return parts.sorted { ($0.number.disc ?? 0, $0.number.track!) < ($1.number.disc ?? 0, $1.number.track!) }
         }
