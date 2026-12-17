@@ -91,12 +91,28 @@ public enum Parts {
     }
 
     /// The folder a book's paths are relative to (its root, or the folder that holds a
-    /// one-file book), and the path of each file. Throws for a file outside that folder.
+    /// one-file book), and the path of each file. Throws for a file outside that folder, a file
+    /// listed twice, and one `files(in:)` would leave out: hidden, a link or not a file, not
+    /// audio by its name, or an original kept by a re-encode.
     static func layout(of book: Book) throws -> (folder: URL, paths: [String]) {
         let folder = folder(of: book)
+        var seen: Set<String> = []
         let paths = try book.files.map { file in
             guard let path = relativePath(file, in: folder) else {
                 throw PartsError.failed("Nothing was changed: \(file.path) is not inside the book's folder \(folder.path).")
+            }
+            guard seen.insert(path.lowercased()).inserted else {
+                throw PartsError.failed("Nothing was changed: \(path) is listed twice in the book.")
+            }
+            let name = file.lastPathComponent
+            if path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) || name.contains(".before-bookmend.")
+                || !extensions.contains(file.pathExtension.lowercased()) {
+                throw PartsError.failed("Nothing was changed: \(path) is not a part of a book (hidden, not audio, or an original kept by a re-encode).")
+            }
+            // Not followed: a link is refused. A missing file is left to the checks to report.
+            if let type = try? FileManager.default.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType,
+               type != .typeRegular {
+                throw PartsError.failed("Nothing was changed: \(path) is not a plain file.")
             }
             return path
         }
@@ -176,8 +192,8 @@ public enum Parts {
             }
         }
         // In the book's order.
-        let index = Dictionary(uniqueKeysWithValues: parts.enumerated().map { ($1.path, $0) })
-        return out.sorted { index[$0.0.path]! < index[$1.0.path]! }
+        let index = Dictionary(parts.enumerated().map { ($1.path, $0) }, uniquingKeysWith: { first, _ in first })
+        return out.sorted { (index[$0.0.path] ?? 0) < (index[$1.0.path] ?? 0) }
     }
 
     /// True when a mend of the book stopped part way: its undo file is there and a part still

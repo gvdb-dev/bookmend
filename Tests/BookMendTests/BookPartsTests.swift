@@ -11,14 +11,25 @@ private func makeFolder() throws -> URL {
 
 /// An MP3 at `path` under `folder`, its folders made, with an album or track number when given.
 @discardableResult
-private func mp3(_ folder: URL, _ path: String, frames: Int, album: String? = nil, track: String? = nil) throws -> URL {
+private func mp3(_ folder: URL, _ path: String, frames: Int, album: String? = nil, track: String? = nil,
+                 disc: String? = nil) throws -> URL {
     let url = folder.appendingPathComponent(path)
     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Fixtures.makeMP3(frames: frames).write(to: url)
     if let album { try Fixtures.setID3Album(url, album) }
-    if let track { try Fixtures.setID3Numbers(url, track: track) }
+    if track != nil || disc != nil { try Fixtures.setID3Numbers(url, track: track, disc: disc) }
     return url
 }
+
+/// CD1/{a,b}.mp3 and CD2/{c,d}.mp3, a book in disc folders.
+private func discBook(in dir: URL) throws {
+    try mp3(dir, "CD1/a.mp3", frames: 11)
+    try mp3(dir, "CD1/b.mp3", frames: 12)
+    try mp3(dir, "CD2/c.mp3", frames: 13)
+    try mp3(dir, "CD2/d.mp3", frames: 14)
+}
+
+private struct Injected: Error {}
 
 /// Every file under the folder by its path relative to it, hidden files included, with its bytes.
 private func contents(_ folder: URL) throws -> [String: Data] {
@@ -175,4 +186,122 @@ private func book(in folder: URL, album: String) throws -> Book {
     let outcome = try Mender.reencodeParts(of: parts)
     #expect(outcome.reencoded.isEmpty && outcome.refused.isEmpty)
     #expect(try contents(dir) == before)
+}
+
+// MARK: Journals of interrupted and failed mends
+
+@Test(arguments: [PartsStage.afterPhase1, .beforeFinal(1)])
+func interruptedDiscBookMendIsFoundAndPutBack(stage: PartsStage) throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try discBook(in: dir)
+    let before = try contents(dir)
+    let discs = try #require(Library.books(at: dir).books.first)
+    #expect(throws: PartsInterrupted.self) {
+        try Mender.mendParts(of: discs, order: .names, dryRun: false, journal: Mender.newPartsJournal(for: discs)) {
+            if $0 == stage { throw PartsInterrupted() }
+        }
+    }
+    let relisted = try #require(Library.books(at: dir).books.first)
+    #expect(relisted.files.count == 4)
+    #expect(Mender.existingPartsJournal(for: relisted) != nil)
+    #expect(throws: PartsError.undoFirst) { try Mender.mendParts(of: relisted, order: .names, dryRun: false) }
+    #expect(try Parts.findings(for: relisted)
+        == [Finding(fault: .notHandled, detail: "a mend of this folder did not finish; run unmend", spans: [])])
+    try Mender.unmendParts(of: relisted)
+    #expect(try contents(dir) == before)
+}
+
+@Test func failedDiscBookMendRollsBackAcrossFolders() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try discBook(in: dir)
+    let before = try contents(dir)
+    let discs = try #require(Library.books(at: dir).books.first)
+    #expect(throws: PartsError.self) {
+        try Mender.mendParts(of: discs, order: .names, dryRun: false, journal: Mender.newPartsJournal(for: discs)) {
+            if $0 == .beforeFinal(2) { throw Injected() }
+        }
+    }
+    #expect(try contents(dir) == before)
+    #expect(Mender.partsJournals(in: dir).isEmpty)
+}
+
+@Test func journalThatLeavesItsFolderIsRefused() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try discBook(in: dir)
+    let before = try contents(dir)
+    let outside = PartsUndoFile(tempID: "abc123", phase: .toFinal,
+                                renames: [.init(from: "../x.mp3", temp: "../x (bookmend abc123).mp3", to: "CD1/a.mp3")], trashed: [])
+    let across = PartsUndoFile(tempID: "abc123", phase: .toFinal,
+                               renames: [.init(from: "CD2/a.mp3", temp: "CD2/a (bookmend abc123).mp3", to: "CD1/a.mp3")], trashed: [])
+    let refused = PartsError.failed("The undo file names a file outside its folder, so nothing was changed.")
+    for record in [outside, across] {
+        let journal = dir.appendingPathComponent(".bookmend-parts-undo.0123456789ab.json")
+        try JSONEncoder().encode(record).write(to: journal)
+        #expect(throws: refused) { try Mender.readJournal(journal) }
+        #expect(throws: refused) { try Mender.unmendParts(journal: journal) }
+        try FileManager.default.removeItem(at: journal)
+        #expect(try contents(dir) == before)
+    }
+}
+
+@Test func trackOrderAcrossDiscFoldersIsRefused() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // CD1/a.mp3 says disc 3, so by track it comes after the parts of CD2.
+    try mp3(dir, "CD1/a.mp3", frames: 11, track: "1", disc: "3")
+    try mp3(dir, "CD1/b.mp3", frames: 12, track: "2")
+    try mp3(dir, "CD2/c.mp3", frames: 13, track: "1")
+    try mp3(dir, "CD2/d.mp3", frames: 14, track: "2")
+    let before = try contents(dir)
+    let discs = try #require(Library.books(at: dir).books.first)
+    let refused = PartsError.failed("Nothing was changed: \"CD1/a.mp3\" comes after \"CD2/d.mp3\" in this order, "
+        + "and a mend does not move parts between folders. Use name order instead.")
+    #expect(throws: refused) { try Mender.mendParts(of: discs, order: .tracks, dryRun: true) }
+    #expect(throws: refused) { try Mender.mendParts(of: discs, order: .tracks, dryRun: false) }
+    #expect(try contents(dir) == before)
+    #expect(Mender.partsJournals(in: dir).isEmpty)
+}
+
+// MARK: Books that are not as the walk makes them
+
+@Test func bookWithAFileThatIsNotAPartIsRefused() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let a = try mp3(dir, "a.mp3", frames: 11)
+    let b = try mp3(dir, "b.mp3", frames: 12)
+    let hidden = try mp3(dir, ".hidden.mp3", frames: 13)
+    let original = try mp3(dir, "c.before-bookmend.mp3", frames: 14)
+    let text = dir.appendingPathComponent("notes.txt")
+    try Data("x".utf8).write(to: text)
+    let link = dir.appendingPathComponent("link.mp3")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: a)
+    let before = try contents(dir)
+    for extra in [hidden, original, text, link] {
+        let book = Book(root: dir, files: [a, b, extra])
+        #expect(throws: PartsError.self) { try Parts.findings(for: book) }
+        #expect(throws: PartsError.self) { try Mender.mendParts(of: book, order: .names, dryRun: false) }
+        #expect(throws: PartsError.self) { try Mender.reencodeParts(of: book) }
+        #expect(try contents(dir) == before)
+        #expect(FileManager.default.fileExists(atPath: link.path))
+    }
+    #expect(Mender.partsJournals(in: dir).isEmpty)
+}
+
+@Test func bookListingAFileTwiceIsRefused() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let a = try mp3(dir, "a.mp3", frames: 11)
+    let b = try mp3(dir, "b.mp3", frames: 12)
+    let before = try contents(dir)
+    let again = dir.appendingPathComponent("./a.mp3")
+    let book = Book(root: dir, files: [a, b, again])
+    let refused = PartsError.failed("Nothing was changed: a.mp3 is listed twice in the book.")
+    #expect(throws: refused) { try Parts.findings(for: book) }
+    #expect(throws: refused) { try Mender.mendParts(of: book, order: .names, dryRun: false) }
+    #expect(throws: refused) { try Mender.reencodeParts(of: book) }
+    #expect(try contents(dir) == before)
+    #expect(Mender.partsJournals(in: dir).isEmpty)
 }
