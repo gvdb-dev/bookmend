@@ -78,6 +78,15 @@ private func mp3(_ folder: URL, _ name: String, track: String? = nil) throws -> 
     #expect(books.first?.relativePaths == ["x.m4a", "y.m4a"])
 }
 
+@Test func seriesAlbumWithChaptersIsNotJoined() throws {
+    let folder = try makeFolder()
+    try m4b(folder, "First.m4b", album: "The Series", chapters: true)
+    try m4b(folder, "Second.m4b", album: "The Series", chapters: true)
+    let books = Library.books(at: folder).books
+    #expect(books.count == 2)
+    #expect(books.allSatisfy { !$0.isParts })
+}
+
 @Test func trackNumbersMakeOneBook() throws {
     let folder = try makeFolder()
     try mp3(folder, "Intro.mp3", track: "1")

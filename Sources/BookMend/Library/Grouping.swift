@@ -38,13 +38,15 @@ enum Grouping {
     /// The books the loose files of one folder make, each in natural order of name. `files`
     /// are in natural order of name. A file that joins no other is a book of its own.
     static func books(_ files: [URL]) -> [[URL]] {
+        // A file with a chapter list is a whole book: no rule joins it to another.
+        let chaptered = Set(files.filter(hasChapters))
         var groups: [[URL]] = []
         var left: [URL] = []
 
         // Same album.
         var byAlbum: [String: [URL]] = [:]
         var albumKeys: [String] = []
-        for url in files {
+        for url in files where !chaptered.contains(url) {
             guard let album = Album.read(url) else { left.append(url); continue }
             let key = album.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
             if byAlbum[key] == nil { albumKeys.append(key) }
@@ -53,13 +55,9 @@ enum Grouping {
         // An album no other file shares is a book of its own.
         groups += albumKeys.map { byAlbum[$0]! }
 
-        // A file with a chapter list is a whole book: the rules below leave it alone.
-        let chaptered = Set(left.filter(hasChapters))
-        let loose = left.filter { !chaptered.contains($0) }
-
         // Same name apart from numbers.
         var bySkeleton: [String: [URL]] = [:]
-        for url in loose {
+        for url in left {
             if let s = skeleton(url.lastPathComponent) { bySkeleton[s, default: []].append(url) }
         }
         var joined: Set<URL> = []
@@ -70,7 +68,7 @@ enum Grouping {
         left.removeAll { joined.contains($0) }
 
         // Track numbers.
-        let numbered = loose.filter { !joined.contains($0) }.map { ($0, TrackNumbers.read($0)) }.filter { $0.1.track != nil }
+        let numbered = left.map { ($0, TrackNumbers.read($0)) }.filter { $0.1.track != nil }
         let pairs = numbered.map { Pair(disc: $0.1.disc, track: $0.1.track!) }
         if numbered.count >= 2, Set(pairs).count == pairs.count, !pairs.allSatisfy({ $0.track == 1 }) {
             let urls = numbered.map(\.0)
@@ -78,7 +76,7 @@ enum Grouping {
             left.removeAll { urls.contains($0) }
         }
 
-        groups += left.map { [$0] }
+        groups += (left + chaptered).map { [$0] }
         return groups
     }
 
