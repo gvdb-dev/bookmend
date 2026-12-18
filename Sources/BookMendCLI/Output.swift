@@ -1,7 +1,7 @@
 import BookMend
 import Foundation
 
-let versionText = "bookmend 0.2.1\n"
+let versionText = "bookmend 0.2.2\n"
 
 let unfinishedMendText = "removed an undo file from a mend that never finished"
 
