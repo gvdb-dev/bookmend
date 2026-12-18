@@ -653,6 +653,16 @@ private func userHome() -> String {
     }
 }
 
+@Test func aVolumeTrashCountsOnlyWhenTheSystemNamesIt() {
+    let volumeTrash = "/Volumes/Books/.Trashes/\(getuid())"
+    let url = URL(fileURLWithPath: "\(volumeTrash)/02 b.mp3").absoluteString
+    #expect(PartsUndoFile.inTrash(url, like: "02 b.mp3", trashes: [volumeTrash]))
+    // A folder someone made and called .Trashes/<uid> is not a Trash.
+    #expect(!PartsUndoFile.inTrash(url, like: "02 b.mp3", trashes: ["\(userHome())/.Trash"]))
+    let planted = URL(fileURLWithPath: "\(userHome())/Music/.Trashes/\(getuid())/02 b.mp3").absoluteString
+    #expect(!PartsUndoFile.inTrash(planted, like: "02 b.mp3", trashes: [volumeTrash]))
+}
+
 @Test func theTrashOfAFolderIsTheOneTheSystemNames() throws {
     let dir = try makeFolder()
     defer { try? FileManager.default.removeItem(at: dir) }

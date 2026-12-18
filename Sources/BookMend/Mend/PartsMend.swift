@@ -144,17 +144,15 @@ struct PartsUndoFile: Codable, Equatable {
 
     private static func resolved(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
 
-    /// True when `text` is a file URL of a file directly in one of `trashes` (or in a volume's
-    /// Trash for this user, `.Trashes/<uid>`), with the extension of `name`. The Trash may have
-    /// renamed the file ("a 2.mp3"), but not changed its kind.
+    /// True when `text` is a file URL of a file directly in one of `trashes`, with the extension
+    /// of `name`. The Trash may have renamed the file ("a 2.mp3"), but not changed its kind. A
+    /// folder is a Trash only when the system names it: one called `.Trashes/<uid>` is not enough.
     static func inTrash(_ text: String, like name: String, trashes: [String]) -> Bool {
         guard let url = URL(string: text), url.isFileURL else { return false }
         let parts = url.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 3, parts.first == "", !parts.dropFirst().contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
         else { return false }
         guard url.pathExtension.lowercased() == (name as NSString).pathExtension.lowercased() else { return false }
-        let folder = parts.dropLast()
-        if folder.last == String(getuid()), folder.dropLast().last == ".Trashes" { return true }
         return trashes.contains(resolved(url.deletingLastPathComponent()))
     }
 }
