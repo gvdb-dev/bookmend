@@ -86,7 +86,7 @@ Re-encoding loses quality, so it runs only with `--allow-reencode` (alone, or na
 - A single file whose parts are not all one format is re-encoded whole.
 - A book in parts whose parts are not all one format has only the parts that differ re-encoded, to the format most of the book is in (AAC-LC at the sample rate, channels and bit rate of a part in that format). The other parts are not touched. MP3 parts are not re-encoded, and are reported.
 
-Each original is kept beside its file as `<name>.before-bookmend.<ext>`, and there is no undo file. `unmend` puts the original back in place of the re-encoded file; the parts of a book renamed in the same mend get their old names back too. When `unmend` finds the original in a folder, the file at the book's name goes to the Trash first, since a fresh copy may have been put there; if it cannot go to the Trash, nothing is changed. A file named on its own is replaced.
+Each original is kept beside its file as `<name>.before-bookmend.<ext>`, and there is no undo file. `unmend` puts the original back in place of the re-encoded file; the parts of a book renamed in the same mend get their old names back too. When `unmend` finds the original in a folder, the file at the book's name goes to the Trash first, since a fresh copy may have been put there; if it cannot go to the Trash (a network share may have none), nothing is changed. A file named on its own is replaced without going to the Trash, so `bookmend unmend <file>` puts the original back there.
 
 ### Output and exit codes
 

@@ -639,7 +639,9 @@ private func unfinishedMend(in folder: URL) throws -> (url: URL, original: Data)
 
     let r = runUnmend([dir.path, "--json"], log, trash: { _ in throw CocoaError(.fileWriteNoPermission) })
     #expect(r.code == 1)
-    let why = "the file at Book.m4b could not be moved to the Trash, so nothing was changed"
+    // A share with no Trash: the line says how to go on.
+    let why = "the file at Book.m4b could not be moved to the Trash, so nothing was changed. "
+        + "To replace it with the original, name the file on its own: bookmend unmend \(current.path)"
     let reports = try JSONDecoder().decode([UnmendReport].self, from: Data(r.out.utf8))
     #expect(reports == [UnmendReport(file: current.path, unmended: false, note: why)])
     #expect(try Data(contentsOf: current) == fresh)

@@ -417,7 +417,9 @@ final class Runner {
         var trashed: URL?
         if !explicit {
             do { trashed = try moveToTrash(item.url) } catch {
-                return refuse("the file at \(item.url.lastPathComponent) could not be moved to the Trash, so nothing was changed")
+                // A share with no Trash, say. Named on its own, the file is replaced without one.
+                return refuse("the file at \(item.url.lastPathComponent) could not be moved to the Trash, so nothing was changed. "
+                              + "To replace it with the original, name the file on its own: bookmend unmend \(name)")
             }
         }
         do {
