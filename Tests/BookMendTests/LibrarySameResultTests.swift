@@ -210,9 +210,12 @@ private func unlock(_ root: URL) {
     let root = try mixedLibrary()
     defer { unlock(root) }
     let walk = Library.books(at: root)
+    #expect(walk.completed)
     #expect(walk.books.count > 25)
     #expect(walk.problems.count == 1)
     #expect(described(walk) == described(LibraryBefore.books(at: root)))
+    let reported = Library.books(at: root, progress: { _ in }, isCancelled: { false })
+    #expect(reported.completed && described(reported) == described(walk))
 
     // Each folder on its own, each file on its own, a path given with a trailing slash or with
     // ".." in it, a missing path and a file that is not audio.

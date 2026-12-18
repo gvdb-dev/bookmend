@@ -6,19 +6,65 @@ public struct LibraryWalk: Sendable {
     public var problems: [(path: String, reason: String)]
     /// Total bytes of the books' files, for estimates.
     public var bytes: Int
+    /// False when the walk was stopped before the end. `books` then holds the books of the
+    /// folders finished before the stop (never a book with only some of its files), `problems`
+    /// what was found until then, and `bytes` the bytes of those books.
+    public var completed = true
+}
+
+/// How far a walk has come.
+public struct LibraryProgress: Sendable, Equatable {
+    /// Folders listed so far.
+    public var folders: Int
+    /// Audio files in those folders.
+    public var files: Int
+    /// Books found so far.
+    public var books: Int
+
+    public init(folders: Int, files: Int, books: Int) {
+        self.folders = folders
+        self.files = files
+        self.books = books
+    }
 }
 
 public enum Library {
     /// A file is one book. A folder is walked with every subfolder.
     public static func books(at url: URL) -> LibraryWalk {
-        var walker = Walker()
+        books(at: url, progress: { _ in })
+    }
+
+    /// As `books(at:)`, reporting progress after each folder is listed and after its books
+    /// are found, and asking `isCancelled` before each folder and before each file whose tags
+    /// are read. Once it returns true, the walk stops and returns what it found, with
+    /// `completed` false. The books found and their order are those of `books(at:)`.
+    public static func books(
+        at url: URL,
+        progress: (LibraryProgress) -> Void,
+        isCancelled: () -> Bool = { false }
+    ) -> LibraryWalk {
+        withoutActuallyEscaping(progress) { progress in
+            withoutActuallyEscaping(isCancelled) { isCancelled in
+                walk(url, progress: progress, isCancelled: isCancelled)
+            }
+        }
+    }
+
+    private static func walk(_ url: URL, progress: @escaping (LibraryProgress) -> Void,
+                             isCancelled: @escaping () -> Bool) -> LibraryWalk {
+        var walker = Walker(progress: progress, isCancelled: isCancelled)
         var isDirectory: ObjCBool = false
         if !FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) {
             walker.problems.append((url.path, "no such file or folder"))
         } else if isDirectory.boolValue {
             walker.walk(url, key: url.standardizedFileURL.resolvingSymlinksInPath().path, isRoot: true)
         } else if isAudio(url.lastPathComponent) {
-            walker.books.append(Book(root: url, files: [url]))
+            if isCancelled() {
+                walker.stopped = true
+            } else {
+                walker.books.append(Book(root: url, files: [url]))
+                progress(LibraryProgress(folders: 0, files: 1, books: 1))
+            }
         } else {
             walker.problems.append((url.path, "not an .m4b, .m4a or .mp3 file"))
         }
@@ -26,7 +72,7 @@ public enum Library {
         let bytes = books.reduce(0) { total, book in
             book.files.reduce(total) { $0 + (walker.sizes[$1] ?? (try? FileIdentity($1).size) ?? 0) }
         }
-        return LibraryWalk(books: books, problems: walker.problems, bytes: bytes)
+        return LibraryWalk(books: books, problems: walker.problems, bytes: bytes, completed: !walker.stopped)
     }
 
     /// An audio file by its name. The original kept beside a re-encoded file is not a book's file.
@@ -79,22 +125,43 @@ struct FolderEntries {
 }
 
 private struct Walker {
+    let progress: (LibraryProgress) -> Void
+    let isCancelled: () -> Bool
     var books: [Book] = []
     var problems: [(path: String, reason: String)] = []
     /// The listed size of every audio file seen.
     var sizes: [URL: Int] = [:]
     /// Folders already walked, by their real path, so none is done twice.
     var seen: Set<String> = []
+    var folders = 0, files = 0
+    var stopped = false
+
+    init(progress: @escaping (LibraryProgress) -> Void, isCancelled: @escaping () -> Bool) {
+        self.progress = progress
+        self.isCancelled = isCancelled
+    }
+
+    private func report() { progress(LibraryProgress(folders: folders, files: files, books: books.count)) }
+
+    /// True, and the walk marked stopped, once `isCancelled` says so.
+    private mutating func stop() -> Bool {
+        if !stopped, isCancelled() { stopped = true }
+        return stopped
+    }
 
     private mutating func list(_ folder: URL, real: String? = nil) throws -> FolderEntries {
         let entries = try FolderEntries(folder, real: real)
+        folders += 1
+        files += entries.files.count
         sizes.merge(entries.sizes) { a, _ in a }
+        report()
         return entries
     }
 
     /// `key` is the folder's real path. Links are never followed, so a subfolder's real path
     /// is its parent's and its name.
     mutating func walk(_ folder: URL, key: String, listed: FolderEntries? = nil, isRoot: Bool = false) {
+        if stop() { return }
         guard seen.insert(key).inserted else { return }
         let entries: FolderEntries
         if let listed {
@@ -108,25 +175,36 @@ private struct Walker {
         // Disc folders are listed once: what a disc folder not taken holds is walked as listed.
         var discListings: [URL: FolderEntries] = [:]
         for sub in entries.folders where Grouping.discNumber(sub.lastPathComponent) != nil {
+            if stop() { return }
             if let e = try? list(sub) { discListings[sub] = e }
         }
+        var found: [Book] = []
         var subfolders = entries.folders
         let discs = Grouping.discs(in: entries.folders) { discListings[$0] }
         if discs.count >= 2 {
-            books.append(Book(root: folder, files: discs.flatMap(\.files)))
+            found.append(Book(root: folder, files: discs.flatMap(\.files)))
             let taken = Set(discs.map(\.folder))
             subfolders.removeAll { taken.contains($0) }
         }
         var albums: [URL: String?] = [:]
-        for group in Grouping.books(entries.files, albums: &albums) {
+        guard let groups = Grouping.books(entries.files, albums: &albums, isCancelled: isCancelled) else {
+            stopped = true
+            return
+        }
+        for group in groups {
             let root = group.count == 1 ? group[0] : folder
             if let album = albums[group[0]] {
-                books.append(Book(root: root, files: group, album: album))
+                found.append(Book(root: root, files: group, album: album))
             } else {
-                books.append(Book(root: root, files: group))
+                found.append(Book(root: root, files: group))
             }
         }
+        books += found
+        if !found.isEmpty { report() }
         let base = key.hasSuffix("/") ? key : key + "/"
-        for sub in subfolders { walk(sub, key: base + sub.lastPathComponent, listed: discListings[sub]) }
+        for sub in subfolders {
+            walk(sub, key: base + sub.lastPathComponent, listed: discListings[sub])
+            if stopped { return }
+        }
     }
 }

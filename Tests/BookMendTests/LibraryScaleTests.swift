@@ -74,10 +74,23 @@ private func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e
 @Test func aLibraryOf500BooksIsWalkedQuickly() throws {
     let lib = try ScaleLibrary.make()
     defer { lib.remove() }
+    var last: LibraryProgress?
     let start = now()
-    let walk = Library.books(at: lib.root)
+    let walk = Library.books(at: lib.root, progress: { last = $0 })
     let seconds = now() - start
+    #expect(walk.completed)
     #expect(walk.books.count == ScaleLibrary.bookCount)
     #expect(walk.problems.isEmpty)
+    #expect(last?.books == ScaleLibrary.bookCount)
     #expect(seconds < 3, "the walk took \(seconds) s")
+}
+
+@Test func aLargeLibraryStopsWhenAsked() throws {
+    let lib = try ScaleLibrary.make(long: false)
+    defer { lib.remove() }
+    var stopAt: Int?
+    let walk = Library.books(at: lib.root, progress: { p in if p.books >= 100, stopAt == nil { stopAt = p.folders } },
+                             isCancelled: { stopAt != nil })
+    #expect(!walk.completed)
+    #expect(walk.books.count >= 100 && walk.books.count < ScaleLibrary.bookCount)
 }

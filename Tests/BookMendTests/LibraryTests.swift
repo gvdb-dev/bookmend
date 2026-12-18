@@ -226,3 +226,75 @@ private func mp3(_ folder: URL, _ name: String, track: String? = nil) throws -> 
     #expect(Set([before, after]).count == 1)
     #expect(before != Book(root: folder, files: [url]))
 }
+
+// MARK: Progress and stopping
+
+private func progressLibrary() throws -> URL {
+    let folder = try makeFolder()
+    try m4b(folder, "Top.m4b", album: "Top")
+    try m4b(folder.appendingPathComponent("Authors/Austen"), "Emma.m4b", album: "Emma")
+    try m4b(folder.appendingPathComponent("Authors/Austen"), "Persuasion.m4b", album: "Persuasion")
+    for n in 1...3 { try mp3(folder.appendingPathComponent("Parts"), "Part 0\(n).mp3") }
+    for disc in ["CD1", "CD2"] { try mp3(folder.appendingPathComponent("Dracula/\(disc)"), "01.mp3") }
+    return folder
+}
+
+@Test func progressCountsFoldersFilesAndBooks() throws {
+    let folder = try progressLibrary()
+    var seen: [LibraryProgress] = []
+    let walk = Library.books(at: folder, progress: { seen.append($0) })
+    #expect(walk.completed)
+    #expect(walk.books == Library.books(at: folder).books)
+    // The folder, Authors, Austen, Parts, Dracula, CD1, CD2.
+    #expect(seen.last == LibraryProgress(folders: 7, files: 8, books: 5))
+    for (a, b) in zip(seen, seen.dropFirst()) {
+        #expect(a.folders <= b.folders && a.files <= b.files && a.books <= b.books)
+    }
+}
+
+@Test func stoppingAtOnceFindsNothing() throws {
+    let folder = try progressLibrary()
+    var calls = 0
+    let walk = Library.books(at: folder, progress: { _ in calls += 1 }, isCancelled: { true })
+    #expect(!walk.completed)
+    #expect(walk.books.isEmpty)
+    #expect(walk.problems.isEmpty)
+    #expect(walk.bytes == 0)
+    #expect(calls == 0)
+    let file = folder.appendingPathComponent("Top.m4b")
+    let one = Library.books(at: file, progress: { _ in }, isCancelled: { true })
+    #expect(!one.completed && one.books.isEmpty)
+}
+
+@Test func stoppingPartWayKeepsOnlyWholeBooks() throws {
+    let folder = try progressLibrary()
+    let all = Library.books(at: folder)
+    var stoppedSomewhere = false
+    for limit in 0...40 {
+        var asked = 0
+        let walk = Library.books(at: folder, progress: { _ in }, isCancelled: { asked += 1; return asked > limit })
+        if walk.completed {
+            #expect(walk.books == all.books && walk.books.map(\.title) == all.books.map(\.title))
+            #expect(walk.bytes == all.bytes)
+            continue
+        }
+        stoppedSomewhere = true
+        // Every book found is one the whole walk finds, with all its files, in the same order.
+        let sameTitles = walk.books.allSatisfy { book in all.books.contains { $0 == book && $0.title == book.title } }
+        #expect(sameTitles, "stopped after \(limit)")
+        #expect(walk.books == all.books.filter { walk.books.contains($0) })
+        let bytes = try walk.books.flatMap(\.files).reduce(0) { $0 + (try FileIdentity($1).size) }
+        #expect(walk.bytes == bytes)
+    }
+    #expect(stoppedSomewhere)
+}
+
+@Test func stoppingWhileReadingTagsDropsTheFolder() throws {
+    let folder = try makeFolder()
+    for a in ["A", "B", "C", "D"] { try m4b(folder, "\(a).m4b", album: a) }
+    var asked = 0
+    // Asked once for the folder, then before each file's tags are read.
+    let walk = Library.books(at: folder, progress: { _ in }, isCancelled: { asked += 1; return asked > 3 })
+    #expect(!walk.completed)
+    #expect(walk.books.isEmpty)
+}

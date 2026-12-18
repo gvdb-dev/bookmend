@@ -37,13 +37,19 @@ enum Grouping {
     }
 
     /// The books the loose files of one folder make, each in natural order of name. `files`
-    /// are in natural order of name. A file that joins no other is a book of its own. Each
-    /// album tag read is put in `albums`.
-    static func books(_ files: [URL], albums: inout [URL: String?]) -> [[URL]] {
+    /// are in natural order of name. A file that joins no other is a book of its own.
+    ///
+    /// Each album tag read is put in `albums`. `isCancelled` is asked before each file whose
+    /// tags are read; nil when it returned true.
+    static func books(_ files: [URL], albums: inout [URL: String?], isCancelled: () -> Bool) -> [[URL]]? {
         // One file is a book of its own, whatever its tags say: nothing to read.
         if files.count == 1 { return [files] }
         // A file with a chapter list is a whole book: no rule joins it to another.
-        let chaptered = Set(files.filter(hasChapters))
+        var chaptered: Set<URL> = []
+        for url in files {
+            if isCancelled() { return nil }
+            if hasChapters(url) { chaptered.insert(url) }
+        }
         var groups: [[URL]] = []
         var left: [URL] = []
 
@@ -51,6 +57,7 @@ enum Grouping {
         var byAlbum: [String: [URL]] = [:]
         var albumKeys: [String] = []
         for url in files where !chaptered.contains(url) {
+            if isCancelled() { return nil }
             let read = Album.read(url)
             albums[url] = .some(read)
             guard let album = read else { left.append(url); continue }
@@ -74,7 +81,12 @@ enum Grouping {
         left.removeAll { joined.contains($0) }
 
         // Track numbers.
-        let numbered = left.map { ($0, TrackNumbers.read($0)) }.filter { $0.1.track != nil }
+        var numbered: [(URL, TrackNumber)] = []
+        for url in left {
+            if isCancelled() { return nil }
+            let numbers = TrackNumbers.read(url)
+            if numbers.track != nil { numbered.append((url, numbers)) }
+        }
         let pairs = numbered.map { Pair(disc: $0.1.disc, track: $0.1.track!) }
         if numbered.count >= 2, Set(pairs).count == pairs.count, !pairs.allSatisfy({ $0.track == 1 }) {
             let urls = numbered.map(\.0)
