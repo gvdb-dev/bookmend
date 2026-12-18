@@ -537,6 +537,73 @@ private struct Injected: Error {}
     #expect(throws: PartsError.failed("There is no readable undo file in this folder.")) { try Mender.unmendParts(in: dir) }
 }
 
+@Test func plantedJournalCannotBringInAFileFromOutsideTheTrash() throws {
+    let dir = try makeFolder()
+    let outsideDir = try makeFolder()
+    var inTrash: [URL] = []
+    defer {
+        removeFromTrash(inTrash)
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.removeItem(at: outsideDir)
+    }
+    try mp3(dir, "01 a.mp3", frames: 30, track: "1")
+    let outside = outsideDir.appendingPathComponent("outside-secret.mp3")
+    try Data("scratch".utf8).write(to: outside)
+    // A real Trash item that is not audio, and a real one that is.
+    let note = outsideDir.appendingPathComponent("note.txt")
+    try Data("note".utf8).write(to: note)
+    var moved: NSURL?
+    try FileManager.default.trashItem(at: note, resultingItemURL: &moved)
+    let noteInTrash = try #require(moved as URL?)
+    inTrash.append(noteInTrash)
+    let part = try mp3(outsideDir, "02 b.mp3", frames: 40, track: "2")
+    try FileManager.default.trashItem(at: part, resultingItemURL: &moved)
+    let partInTrash = try #require(moved as URL?)
+    inTrash.append(partInTrash)
+
+    let refused = PartsError.failed("The undo file names a file in the Trash that cannot be one of the parts, so nothing was changed.")
+    let journal = dir.appendingPathComponent(".bookmend-parts-undo.json")
+    let genuine = PartsUndoFile.Trashed(name: "02 b.mp3", trashURL: partInTrash.absoluteString)
+    let planted: [[PartsUndoFile.Trashed]] = [
+        [.init(name: "stolen.mp3", trashURL: outside.absoluteString)],
+        // Inside the Trash, but not the part's kind of file.
+        [.init(name: "stolen.mp3", trashURL: noteInTrash.absoluteString)],
+        [.init(name: "stolen.txt", trashURL: noteInTrash.absoluteString)],
+        // A way out of the Trash, and a URL that is not a file.
+        [.init(name: "stolen.mp3", trashURL: partInTrash.deletingLastPathComponent().absoluteString + "../x.mp3")],
+        [.init(name: "stolen.mp3", trashURL: "https://example.com/.Trash/x.mp3")],
+        // An undo file that is not one.
+        [.init(name: "02 b.mp3", trashURL: partInTrash.absoluteString, sidecar: true, sidecarTrashURL: outside.absoluteString)],
+        // One good entry does not let the rest through: nothing comes back.
+        [genuine, .init(name: "stolen.mp3", trashURL: outside.absoluteString)],
+    ]
+    for trashed in planted {
+        let record = PartsUndoFile(tempID: "abc123", phase: .planned, renames: [], trashed: trashed)
+        try JSONEncoder().encode(record).write(to: journal)
+        #expect(throws: refused, "\(trashed)") { try Mender.unmendParts(in: dir) }
+        #expect(try names(dir) == ["01 a.mp3"])
+        #expect(FileManager.default.fileExists(atPath: outside.path))
+        #expect(FileManager.default.fileExists(atPath: partInTrash.path))
+        #expect(FileManager.default.fileExists(atPath: journal.path))
+    }
+}
+
+@Test func journalTrashPlacesAreTheTrashOnly() {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let uid = getuid()
+    let good = ["\(home)/.Trash/02 b.mp3", "\(home)/.Trash/02 b 2.mp3", "/Volumes/Books/.Trashes/\(uid)/02 b.mp3"]
+    for path in good {
+        #expect(PartsUndoFile.inTrash(URL(fileURLWithPath: path).absoluteString, like: "02 b.mp3"), "\(path)")
+    }
+    #expect(PartsUndoFile.inTrash(URL(fileURLWithPath: "\(home)/.Trash/a.mp3.bookmend-undo 2.json").absoluteString,
+                                  like: "a.mp3.bookmend-undo.json"))
+    let bad = ["\(home)/02 b.mp3", "\(home)/.Trash/sub/02 b.mp3", "\(home)/.Trash/02 b.m4a", "/tmp/.Trash/02 b.mp3",
+               "/Volumes/Books/.Trashes/\(uid + 1)/02 b.mp3", "/Volumes/Books/.Trashes/02 b.mp3"]
+    for path in bad {
+        #expect(!PartsUndoFile.inTrash(URL(fileURLWithPath: path).absoluteString, like: "02 b.mp3"), "\(path)")
+    }
+}
+
 @Test func trashedFileWithUnknownLocationIsReportedAndKept() throws {
     let dir = try makeFolder()
     defer { try? FileManager.default.removeItem(at: dir) }

@@ -113,6 +113,39 @@ struct PartsUndoFile: Codable, Equatable {
             [r.from, r.temp, r.to].allSatisfy(safe) && folder(r.temp) == folder(r.from) && folder(r.to) == folder(r.from)
         } && trashed.allSatisfy { safe($0.name) } && (book ?? []).allSatisfy(safe)
     }
+
+    /// True when every file the journal says is in the Trash is one the undo may bring back: a
+    /// part (an audio file) or its undo file, each in a Trash and of the same kind as its name.
+    var trashIsSafe: Bool {
+        trashed.allSatisfy { t in
+            Parts.extensions.contains((t.name as NSString).pathExtension.lowercased())
+                && t.trashURL.map { Self.inTrash($0, like: t.name) } != false
+                && t.sidecarTrashURL.map { Self.inTrash($0, like: t.name + Mender.sidecarSuffix) } != false
+        }
+    }
+
+    /// True when `text` is a file URL of a file directly in the user's Trash (`~/.Trash`) or in
+    /// a volume's Trash for this user (`.Trashes/<uid>`), with the extension of `name`. The Trash
+    /// may have renamed the file ("a 2.mp3"), but not changed its kind.
+    static func inTrash(_ text: String, like name: String) -> Bool {
+        guard let url = URL(string: text), url.isFileURL else { return false }
+        let parts = url.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 3, parts.first == "", !parts.dropFirst().contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
+        else { return false }
+        guard url.pathExtension.lowercased() == (name as NSString).pathExtension.lowercased() else { return false }
+        let folder = parts.dropLast()
+        if folder.last == String(getuid()), folder.dropLast().last == ".Trashes" { return true }
+        guard folder.last == ".Trash" else { return false }
+        let home = folder.dropLast().joined(separator: "/")
+        return homes.contains(home)
+    }
+
+    /// The user's home folder, and in a sandbox the app's own home too.
+    private static var homes: Set<String> {
+        var out: Set<String> = [NSHomeDirectory(), FileManager.default.homeDirectoryForCurrentUser.path]
+        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir { out.insert(String(cString: dir)) }
+        return Set(out.map { ($0 as NSString).standardizingPath })
+    }
 }
 
 /// Points in a mend where a test can fail it or stop it.
@@ -472,7 +505,7 @@ extension Mender {
         try fm.moveItem(at: source, to: target)
     }
 
-    /// A journal of version 2 or 3, its paths inside its folder.
+    /// A journal of version 2 or 3, its paths inside its folder and its Trash places in a Trash.
     static func readJournal(_ url: URL) throws -> PartsUndoFile {
         struct Version: Decodable { var version: Int }
         let data: Data
@@ -489,6 +522,9 @@ extension Mender {
             throw PartsError.failed("There is no readable undo file in this folder.")
         }
         guard record.isSafe else { throw PartsError.failed("The undo file names a file outside its folder, so nothing was changed.") }
+        guard record.trashIsSafe else {
+            throw PartsError.failed("The undo file names a file in the Trash that cannot be one of the parts, so nothing was changed.")
+        }
         return record
     }
 
