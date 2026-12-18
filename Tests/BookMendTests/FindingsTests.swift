@@ -58,3 +58,13 @@ import BookMendFixtures
     let other = try #require(try JSONSerialization.jsonObject(with: encoder.encode(plain)) as? [String: Any])
     #expect(other["severity"] is NSNull)
 }
+
+@Test func aWholeNumberThatDoesNotFitIsNil() {
+    #expect(Int(rounding: 2.5) == 3)
+    #expect(Int(rounding: 2.9, .towardZero) == 2)
+    #expect(UInt64(rounding: 1.8e19) == 18_000_000_000_000_000_000)
+    for v in [Double.nan, .infinity, -.infinity, 9.3e18] { #expect(Int(rounding: v) == nil, "\(v)") }
+    #expect(UInt64(rounding: -1) == nil)
+    #expect(UInt64(rounding: 1.9e19) == nil)
+    #expect(Int64(rounding: Double(Int64.max)) == nil)
+}

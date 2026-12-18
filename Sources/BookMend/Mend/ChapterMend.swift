@@ -111,6 +111,8 @@ enum ChapterMend {
             } else if let box = NeroList.box(wanted, header: list.header) {
                 nero = box
                 neroTarget = wanted
+            } else if wanted.contains(where: { NeroList.ticks($0.start) == nil }) {
+                refuse(list.chapters, "the chapter times are too large for the Nero list")
             } else {
                 refuse(list.chapters, "there are too many chapters for the Nero list")
             }
@@ -131,9 +133,13 @@ enum ChapterMend {
     private static func unwritable(_ track: ChapterTrack, _ target: [Chapter], sound: Double) -> String? {
         if let edits = track.editList, !edits.isPlain { return "chapter track has an edit list" }
         if target[0].start != 0 { return "the first chapter does not start at the beginning" }
-        let ticks = target.map { Int(($0.start * Double(track.timescale)).rounded()) }
-        let end = Int((sound * Double(track.timescale)).rounded())
-        if zip(ticks, ticks.dropFirst() + [end]).contains(where: { $0 >= $1 }) {
+        let scale = Double(track.timescale)
+        let ticks = (target.map(\.start) + [sound]).compactMap { Int(rounding: $0 * scale) }
+        // The track's length in the movie's timescale (at most 2^32 - 1) comes from the sound too.
+        guard ticks.count == target.count + 1, Int(rounding: sound * Double(UInt32.max)) != nil else {
+            return "the chapter times are too large for the chapter track"
+        }
+        if zip(ticks, ticks.dropFirst()).contains(where: { $0 >= $1 }) {
             return "the chapters are too close together for the chapter track"
         }
         return nil
@@ -189,8 +195,8 @@ enum ChapterMend {
         let sound = plan.original.soundDuration
         let ts = Double(track.timescale)
         guard let target = plan.quickTimeTarget else { throw MP4Error.malformed("chapter target") }
-        let ticks = target.map { Int(($0.start * ts).rounded()) }
-        let end = Int((sound * ts).rounded())
+        let ticks = target.compactMap { Int(rounding: $0.start * ts) }
+        guard ticks.count == target.count, let end = Int(rounding: sound * ts) else { throw MP4Error.malformed("chapter times") }
         let deltas = zip(ticks, ticks.dropFirst() + [end]).map { $1 - $0 }
         guard deltas.allSatisfy({ $0 > 0 && $0 <= Int(UInt32.max) }) else { throw MP4Error.malformed("chapter times") }
 
@@ -269,8 +275,9 @@ enum ChapterMend {
 
         // The track lasts as long as the sound.
         let movieScale = Int(try f.u32(at: mvhd.body.lowerBound + (try f.u8(at: mvhd.body.lowerBound) == 1 ? 20 : 12)))
+        guard let trackLength = Int(rounding: sound * Double(movieScale)) else { throw MP4Error.malformed("duration overflow") }
         let durations: [(box: Box, at: (Bool) -> Int, value: Int)] = [
-            (track.tkhd, { $0 ? 28 : 20 }, Int((sound * Double(movieScale)).rounded())),
+            (track.tkhd, { $0 ? 28 : 20 }, trackLength),
             (track.mdhd, { $0 ? 24 : 16 }, end),
         ]
         for d in durations {

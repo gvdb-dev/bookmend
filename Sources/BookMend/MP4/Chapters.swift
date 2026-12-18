@@ -291,7 +291,9 @@ struct ChapterTrack {
             guard count <= sizes.count - starts.count else { throw MP4Error.malformed(path + " stts") }
             for _ in 0..<count {
                 starts.append(ticks)
-                ticks += delta
+                let (next, over) = ticks.addingReportingOverflow(delta)
+                guard !over else { throw MP4Error.malformed(path + " stts") }
+                ticks = next
             }
         }
         guard starts.count == sizes.count else { throw MP4Error.malformed(path + " stts") }
@@ -397,8 +399,11 @@ struct NeroList {
                         chapters: chapters)
     }
 
+    /// A chapter's start in the Nero list's units (100 ns), or nil when it does not fit.
+    static func ticks(_ start: Double) -> UInt64? { UInt64(rounding: max(0, start) * 10_000_000) }
+
     /// A whole `chpl` box with these chapters, in the header layout read. Nil if the count does
-    /// not fit that layout.
+    /// not fit that layout, or a start does not fit its field.
     static func box(_ chapters: [Chapter], header: Data) -> Data? {
         var h = header
         let version = h.first ?? 0
@@ -411,7 +416,8 @@ struct NeroList {
         }
         var body = h
         for c in chapters {
-            body.append(contentsOf: MoovEdit.be(UInt64(max(0, (c.start * 10_000_000).rounded()))))
+            guard let start = ticks(c.start) else { return nil }
+            body.append(contentsOf: MoovEdit.be(start))
             let title = ChapterList.truncated(c.title, to: ChapterList.neroTitleLimit)
             body.append(UInt8(title.count))
             body.append(title)

@@ -453,3 +453,22 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
     #expect(try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date == modified)
     #expect(try MappedFile(url).u32(at: last.start) == 0)
 }
+
+// MARK: Crafted files
+
+@Test func aChapterMendOfSoundTooLongToCountRefusesTheBook() throws {
+    let url = try book()
+    defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
+    // A QuickTime list with a chapter of no length, so it must be written again.
+    try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D")])
+    try Fixtures.addNeroChapters(url, [(0, "Alpha"), (10, "Beta"), (20, "Gamma")])
+    try Fixtures.stretchSound(url)
+    let sound = try MP4Audio(url).soundDuration
+    #expect(sound > 1e16)
+    let before = try Data(contentsOf: url)
+
+    let outcome = try Mender.mend(url, only: [.chapters])
+    #expect(outcome.refused.contains { $0.1 == "the chapter times are too large for the chapter track" }, "\(outcome.refused)")
+    #expect(outcome.mended.isEmpty)
+    #expect(try Data(contentsOf: url) == before)
+}

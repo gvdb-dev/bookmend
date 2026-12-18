@@ -44,9 +44,11 @@ public enum Reencode {
         try checkExtension(url)
         let mp4 = try MP4Audio(url)
         guard let config = mp4.config else { throw Refused("the first part is not AAC") }
-        let bits = Double(mp4.packets.sizes.reduce(0, +) * 8)
+        let bits = mp4.packets.sizes.reduce(0.0) { $0 + Double($1) } * 8
         let average = mp4.soundDuration > 0 ? bits / mp4.soundDuration : 0
-        let rounded = Int((average / 8000).rounded()) * 8000
+        guard let rounded = Int(rounding: (average / 8000).rounded() * 8000) else {
+            throw Refused("the bit rate cannot be worked out")
+        }
         return AudioTarget(sampleRate: config.sampleRate, channels: config.channels, bitRate: max(32_000, rounded))
     }
 
@@ -399,7 +401,7 @@ public enum Reencode {
         else { return wanted }
         let w = Double(wanted)
         let nearest = ranges.map { min(max(w, $0.mMinimum), $0.mMaximum) }.min { abs($0 - w) < abs($1 - w) } ?? w
-        return Int(nearest.rounded())
+        return Int(rounding: nearest) ?? wanted
     }
 
     /// The writer works in `<temp>.sb-…` beside its output and deletes it some time after it
@@ -447,8 +449,10 @@ public enum Reencode {
         bytes.append(text)
         bytes.append(ChapterMend.encd)
         let scale = Double(chapterTimescale)
-        let from = Int64((start * scale).rounded())
-        let to = max(from + 1, Int64((end * scale).rounded()))
+        guard let from = Int64(rounding: start * scale), let until = Int64(rounding: end * scale) else {
+            throw Refused("the chapter times are too large to write")
+        }
+        let to = max(from + 1, until)
 
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(

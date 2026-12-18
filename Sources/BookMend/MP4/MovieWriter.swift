@@ -177,10 +177,21 @@ enum MovieWriter {
         for c in 0..<count {
             while run + 1 < map.count, map[run + 1].first <= c + 1 { run += 1 }
             let per = map.isEmpty ? 0 : map[run].perChunk
+            // A crafted table can say more bytes than an Int holds: that fails the book.
+            let here = min(per, max(0, n - sample))
             var total = 0
-            for _ in 0..<per where sample < n {
-                total += fixed != 0 ? fixed : Int(try f.u32(at: stsz.body.lowerBound + 12 + sample * 4))
-                sample += 1
+            if fixed != 0 {
+                let (product, over) = here.multipliedReportingOverflow(by: fixed)
+                guard !over else { throw MP4Error.malformed("stsz") }
+                total = product
+                sample += here
+            } else {
+                for _ in 0..<here {
+                    let (sum, over) = total.addingReportingOverflow(Int(try f.u32(at: stsz.body.lowerBound + 12 + sample * 4)))
+                    guard !over else { throw MP4Error.malformed("stsz") }
+                    total = sum
+                    sample += 1
+                }
             }
             lengths.append(total)
         }
