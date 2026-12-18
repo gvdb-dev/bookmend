@@ -16,7 +16,7 @@ public enum Library {
         if !FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) {
             walker.problems.append((url.path, "no such file or folder"))
         } else if isDirectory.boolValue {
-            walker.walk(url)
+            walker.walk(url, key: url.standardizedFileURL.resolvingSymlinksInPath().path, isRoot: true)
         } else if isAudio(url.lastPathComponent) {
             walker.books.append(Book(root: url, files: [url]))
         } else {
@@ -24,7 +24,7 @@ public enum Library {
         }
         let books = walker.books.sorted { pathLess($0.files[0], $1.files[0]) }
         let bytes = books.reduce(0) { total, book in
-            book.files.reduce(total) { $0 + ((try? FileIdentity($1).size) ?? 0) }
+            book.files.reduce(total) { $0 + (walker.sizes[$1] ?? (try? FileIdentity($1).size) ?? 0) }
         }
         return LibraryWalk(books: books, problems: walker.problems, bytes: bytes)
     }
@@ -43,23 +43,36 @@ public enum Library {
 }
 
 /// What a folder directly holds: audio files and subfolders, each in natural order of name.
-/// Hidden entries and links are left out.
+/// Hidden entries and links are left out. The listing fetches each entry's kind and size with
+/// it, so no entry is looked up again (one round trip per batch of entries on a network share).
 struct FolderEntries {
     var files: [URL] = []
     var folders: [URL] = []
+    /// The size of each of `files`, as listed.
+    var sizes: [URL: Int] = [:]
 
-    init(_ folder: URL) throws {
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
-        // Built from the folder's own URL, so paths keep the form the caller gave.
-        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { !$0.hasPrefix(".") }
-        for name in names.sorted(by: Parts.naturalLess) {
-            let url = folder.appendingPathComponent(name)
-            let values = try? url.resourceValues(forKeys: keys)
-            if values?.isSymbolicLink == true { continue }
-            if values?.isDirectory == true {
-                folders.append(url)
-            } else if values?.isRegularFile == true, Library.isAudio(url.lastPathComponent) {
+    private static let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+
+    /// `real` is the folder's real path, when known: the listing does not follow a link, so a
+    /// folder given as a link is listed by its real path (the URLs made keep `folder`'s form).
+    init(_ folder: URL, real: String? = nil) throws {
+        let at = real.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? folder
+        let listed = try FileManager.default.contentsOfDirectory(at: at, includingPropertiesForKeys: Self.keys)
+        var entries: [(name: String, values: URLResourceValues?)] = []
+        for item in listed {
+            let name = item.lastPathComponent
+            if name.hasPrefix(".") { continue }
+            entries.append((name, try? item.resourceValues(forKeys: Set(Self.keys))))
+        }
+        for (name, values) in entries.sorted(by: { Parts.naturalLess($0.name, $1.name) }) {
+            guard let values, values.isSymbolicLink != true else { continue }
+            if values.isDirectory == true {
+                // Built from the folder's own URL, so paths keep the form the caller gave.
+                folders.append(folder.appendingPathComponent(name, isDirectory: true))
+            } else if values.isRegularFile == true, Library.isAudio(name) {
+                let url = folder.appendingPathComponent(name, isDirectory: false)
                 files.append(url)
+                sizes[url] = values.fileSize ?? 0
             }
         }
     }
@@ -68,18 +81,37 @@ struct FolderEntries {
 private struct Walker {
     var books: [Book] = []
     var problems: [(path: String, reason: String)] = []
+    /// The listed size of every audio file seen.
+    var sizes: [URL: Int] = [:]
     /// Folders already walked, by their real path, so none is done twice.
     var seen: Set<String> = []
 
-    mutating func walk(_ folder: URL) {
-        guard seen.insert(folder.standardizedFileURL.resolvingSymlinksInPath().path).inserted else { return }
+    private mutating func list(_ folder: URL, real: String? = nil) throws -> FolderEntries {
+        let entries = try FolderEntries(folder, real: real)
+        sizes.merge(entries.sizes) { a, _ in a }
+        return entries
+    }
+
+    /// `key` is the folder's real path. Links are never followed, so a subfolder's real path
+    /// is its parent's and its name.
+    mutating func walk(_ folder: URL, key: String, listed: FolderEntries? = nil, isRoot: Bool = false) {
+        guard seen.insert(key).inserted else { return }
         let entries: FolderEntries
-        do { entries = try FolderEntries(folder) } catch {
-            problems.append((folder.path, Mender.reason(error)))
-            return
+        if let listed {
+            entries = listed
+        } else {
+            do { entries = try list(folder, real: isRoot ? key : nil) } catch {
+                problems.append((folder.path, Mender.reason(error)))
+                return
+            }
+        }
+        // Disc folders are listed once: what a disc folder not taken holds is walked as listed.
+        var discListings: [URL: FolderEntries] = [:]
+        for sub in entries.folders where Grouping.discNumber(sub.lastPathComponent) != nil {
+            if let e = try? list(sub) { discListings[sub] = e }
         }
         var subfolders = entries.folders
-        let discs = Grouping.discs(in: entries.folders)
+        let discs = Grouping.discs(in: entries.folders) { discListings[$0] }
         if discs.count >= 2 {
             books.append(Book(root: folder, files: discs.flatMap(\.files)))
             let taken = Set(discs.map(\.folder))
@@ -88,6 +120,7 @@ private struct Walker {
         for group in Grouping.books(entries.files) {
             books.append(Book(root: group.count == 1 ? group[0] : folder, files: group))
         }
-        for sub in subfolders { walk(sub) }
+        let base = key.hasSuffix("/") ? key : key + "/"
+        for sub in subfolders { walk(sub, key: base + sub.lastPathComponent, listed: discListings[sub]) }
     }
 }

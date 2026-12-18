@@ -21,12 +21,13 @@ enum Grouping {
     }
 
     /// The subfolders named as discs that hold audio files and no subfolders, in disc order
-    /// (natural order of names between equal numbers).
-    static func discs(in folders: [URL]) -> [Disc] {
+    /// (natural order of names between equal numbers). `listing` gives what a folder holds,
+    /// nil when it cannot be read.
+    static func discs(in folders: [URL], listing: (URL) -> FolderEntries?) -> [Disc] {
         var out: [Disc] = []
         for folder in folders {
             guard let number = discNumber(folder.lastPathComponent),
-                  let entries = try? FolderEntries(folder), !entries.files.isEmpty, entries.folders.isEmpty else { continue }
+                  let entries = listing(folder), !entries.files.isEmpty, entries.folders.isEmpty else { continue }
             out.append(Disc(folder: folder, number: number, files: entries.files))
         }
         return out.sorted {
