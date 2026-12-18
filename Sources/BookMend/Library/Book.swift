@@ -39,6 +39,14 @@ public struct Book: Sendable, Equatable, Hashable {
             ?? (single ? root.deletingPathExtension().lastPathComponent : root.lastPathComponent)
     }
 
+    /// As `init(root:files:)`, with the album tag of the first file already read.
+    init(root: URL, files: [URL], album: String?) {
+        self.root = root
+        self.files = files
+        let single = files.count == 1 && files[0] == root
+        title = album ?? (single ? root.deletingPathExtension().lastPathComponent : root.lastPathComponent)
+    }
+
     /// The identity of each file, in play order.
     public func identity() throws -> [FileIdentity] {
         try files.map(FileIdentity.init)

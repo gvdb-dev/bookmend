@@ -37,8 +37,11 @@ enum Grouping {
     }
 
     /// The books the loose files of one folder make, each in natural order of name. `files`
-    /// are in natural order of name. A file that joins no other is a book of its own.
-    static func books(_ files: [URL]) -> [[URL]] {
+    /// are in natural order of name. A file that joins no other is a book of its own. Each
+    /// album tag read is put in `albums`.
+    static func books(_ files: [URL], albums: inout [URL: String?]) -> [[URL]] {
+        // One file is a book of its own, whatever its tags say: nothing to read.
+        if files.count == 1 { return [files] }
         // A file with a chapter list is a whole book: no rule joins it to another.
         let chaptered = Set(files.filter(hasChapters))
         var groups: [[URL]] = []
@@ -48,7 +51,9 @@ enum Grouping {
         var byAlbum: [String: [URL]] = [:]
         var albumKeys: [String] = []
         for url in files where !chaptered.contains(url) {
-            guard let album = Album.read(url) else { left.append(url); continue }
+            let read = Album.read(url)
+            albums[url] = .some(read)
+            guard let album = read else { left.append(url); continue }
             let key = album.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
             if byAlbum[key] == nil { albumKeys.append(key) }
             byAlbum[key, default: []].append(url)

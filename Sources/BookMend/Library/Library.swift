@@ -117,8 +117,14 @@ private struct Walker {
             let taken = Set(discs.map(\.folder))
             subfolders.removeAll { taken.contains($0) }
         }
-        for group in Grouping.books(entries.files) {
-            books.append(Book(root: group.count == 1 ? group[0] : folder, files: group))
+        var albums: [URL: String?] = [:]
+        for group in Grouping.books(entries.files, albums: &albums) {
+            let root = group.count == 1 ? group[0] : folder
+            if let album = albums[group[0]] {
+                books.append(Book(root: root, files: group, album: album))
+            } else {
+                books.append(Book(root: root, files: group))
+            }
         }
         let base = key.hasSuffix("/") ? key : key + "/"
         for sub in subfolders { walk(sub, key: base + sub.lastPathComponent, listed: discListings[sub]) }

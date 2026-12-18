@@ -232,3 +232,12 @@ private func unlock(_ root: URL) {
         #expect(described(Library.books(at: start)) == described(LibraryBefore.books(at: start)), "\(start.path)")
     }
 }
+
+@Test func theScaleLibraryFindsWhatItFoundBefore() throws {
+    // With a short file for the single books, so the old walk is quick enough to run.
+    let lib = try ScaleLibrary.make(long: false)
+    defer { lib.remove() }
+    let walk = Library.books(at: lib.root)
+    #expect(walk.books.count == ScaleLibrary.bookCount)
+    #expect(described(walk) == described(LibraryBefore.books(at: lib.root)))
+}

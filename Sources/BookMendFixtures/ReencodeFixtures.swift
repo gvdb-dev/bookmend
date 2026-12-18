@@ -114,6 +114,78 @@ extension Fixtures {
     }
 }
 
+// MARK: Long files
+
+extension Fixtures {
+    /// Writes a long file quickly: the packets of `seed` (a file as `makeAAC` writes it), `times`
+    /// over, one after another in one `mdat`, with the seed's sample description and new sample
+    /// tables and durations. The seed's gapless info is left out. The result is `ftyp`, `moov`,
+    /// `mdat`, so the index is at the front.
+    public static func repeatSound(_ seed: URL, times: Int, to url: URL) throws {
+        precondition(times >= 1)
+        let a = try Data(contentsOf: seed)
+        let ta = try tables(a)
+        let top = try pieces(a, in: 0..<a.count)
+        guard let ftyp = top.first(where: { $0.type == "ftyp" }), let moovPiece = top.first(where: { $0.type == "moov" })
+        else { throw MP4Error.malformed("fixture: ftyp") }
+        var moov = Data(a[moovPiece.start..<(moovPiece.start + moovPiece.size)])
+        if let udta = try child("udta", of: Piece(type: "moov", start: 0, size: moov.count), in: moov) {
+            put(&moov, UInt64(moov.count - udta.size), at: 0, bytes: 4)
+            moov.removeSubrange(udta.start..<(udta.start + udta.size))
+        }
+        let m = Piece(type: "moov", start: 0, size: moov.count)
+        guard let mvhd = try child("mvhd", of: m, in: moov), moov[mvhd.start + 8] == 0,
+              let trak = try child("trak", of: m, in: moov), let tkhd = try child("tkhd", of: trak, in: moov),
+              moov[tkhd.start + 8] == 0, let mdia = try child("mdia", of: trak, in: moov),
+              let mdhd = try child("mdhd", of: mdia, in: moov), let minf = try child("minf", of: mdia, in: moov),
+              let stbl = try child("stbl", of: minf, in: moov)
+        else { throw MP4Error.malformed("fixture: moov") }
+
+        func u32s(_ values: [Int]) -> Data { Data(values.flatMap(word)) }
+        func full(_ type: String, _ body: Data) -> Data {
+            var out = Data(word(16 + body.count - 4) + Array(type.utf8) + [0, 0, 0, 0])
+            out.append(body)
+            return out
+        }
+        let runs = Array([[(count: Int, delta: Int)]](repeating: ta.stts, count: times).joined())
+        let chunks = ta.chunkOffsets.count
+        let stsc = (0..<times).flatMap { k in ta.stsc.map { [$0.first + k * chunks, $0.perChunk, 1] } }
+        let sizes = Array([[Int]](repeating: ta.sizes, count: times).joined())
+        let stsd = full("stsd", u32s([1]) + ta.entry)
+        func newStbl(_ offsets: [Int]) -> Data {
+            let body = stsd
+                + full("stts", u32s([runs.count] + runs.flatMap { [$0.count, $0.delta] }))
+                + full("stsc", u32s([stsc.count] + stsc.flatMap { $0 }))
+                + full("stsz", u32s([0, sizes.count] + sizes))
+                + full("stco", u32s([offsets.count] + offsets))
+            return Data(word(8 + body.count) + Array("stbl".utf8)) + body
+        }
+        let placeholder = newStbl(Array(repeating: 0, count: chunks * times))
+        let delta = placeholder.count - stbl.size
+        for p in [m, trak, mdia, minf] { put(&moov, UInt64(be32(moov, p.start) + delta), at: p.start, bytes: 4) }
+
+        let ticks = runs.reduce(0) { $0 + $1.count * $1.delta }
+        let movieScale = be32(moov, mvhd.start + 20)
+        let movieTicks = Int((Double(ticks) / Double(ta.timescale) * Double(movieScale)).rounded())
+        put(&moov, UInt64(movieTicks), at: mvhd.start + 24, bytes: 4)
+        put(&moov, UInt64(movieTicks), at: tkhd.start + 28, bytes: 4)
+        put(&moov, UInt64(ticks), at: mdhd.start + 24, bytes: 4)
+
+        let bodyStart = ftyp.size + moov.count + delta + 8
+        let body = a[ta.mdatBody]
+        let offsets = (0..<times).flatMap { k in
+            ta.chunkOffsets.map { bodyStart + k * body.count + $0 - ta.mdatBody.lowerBound }
+        }
+        moov.replaceSubrange(stbl.start..<(stbl.start + stbl.size), with: newStbl(offsets))
+
+        var out = Data(a[ftyp.start..<(ftyp.start + ftyp.size)])
+        out.append(moov)
+        out.append(contentsOf: word(8 + body.count * times) + Array("mdat".utf8))
+        for _ in 0..<times { out.append(body) }
+        try out.write(to: url)
+    }
+}
+
 // MARK: Tags
 
 extension Fixtures {
