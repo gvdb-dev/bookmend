@@ -431,15 +431,24 @@ final class Runner {
             unmendReports.append(UnmendReport(file: name, unmended: true, note: note))
             return .done
         } catch {
-            var why = reason(error)
-            if let trashed {
-                do { try fm.moveItem(at: trashed, to: item.url) } catch {
-                    why += " The file that was at \(item.url.lastPathComponent) is in the Trash at \(trashed.path)."
-                }
-            } else if !explicit {
-                why += " The file that was at \(item.url.lastPathComponent) is in the Trash."
+            guard !explicit else { return refuse(reason(error)) }
+            // Something did change: the file went to the Trash. When it cannot come back, the
+            // line leads with where it is.
+            let failed: String
+            switch error {
+            case Reencode.RevertError.noOriginal(let path): failed = "the original was not found at \(path)"
+            case Reencode.RevertError.notAFile(let path): failed = "the original at \(path) is not a plain file"
+            default: failed = reason(error)
             }
-            return refuse(why)
+            let was = "the file that was at \(item.url.lastPathComponent)"
+            guard let trashed else {
+                return refuse("\(was) is in the Trash. The original could not be put back (\(failed)).")
+            }
+            do { try fm.moveItem(at: trashed, to: item.url) } catch {
+                return refuse("\(was) is in the Trash at \(trashed.path). The original could not be put back (\(failed)), "
+                              + "and the file could not be moved back (\(reason(error))).")
+            }
+            return refuse(reason(error))
         }
     }
 

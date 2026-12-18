@@ -654,6 +654,32 @@ private func unfinishedMend(in folder: URL) throws -> (url: URL, original: Data)
     #expect(try Data(contentsOf: current) == original)
 }
 
+@Test func unmendThatCannotUndoItsTrashStepSaysWhereTheFileIs() throws {
+    let dir = try makeFolder()
+    let aside = try makeFolder()
+    let log = TrashLog()
+    defer { log.clean(); try? FileManager.default.removeItem(at: dir); try? FileManager.default.removeItem(at: aside) }
+    let current = dir.appendingPathComponent("Book.m4b")
+    let kept = dir.appendingPathComponent("Book.before-bookmend.m4b")
+    try Fixtures.makeAAC(at: current, seconds: 3)
+    try Fixtures.makeAAC(at: kept, seconds: 1)
+    let fresh = try Data(contentsOf: current)
+    // The Trash takes the file, the kept original goes before the revert, and the place the
+    // Trash names is not there to move the file back from.
+    let place = aside.appendingPathComponent("gone").appendingPathComponent("Book.m4b")
+    let r = runUnmend([dir.path, "--json"], log, trash: { url in
+        try FileManager.default.moveItem(at: url, to: aside.appendingPathComponent("Book.m4b"))
+        try FileManager.default.removeItem(at: kept)
+        return place
+    })
+    #expect(r.code == 1)
+    let reports = try JSONDecoder().decode([UnmendReport].self, from: Data(r.out.utf8))
+    let note = try #require(reports.first?.note)
+    #expect(note.hasPrefix("the file that was at Book.m4b is in the Trash at \(place.path)."), "\(note)")
+    #expect(!note.contains("nothing was changed"), "\(note)")
+    #expect(try Data(contentsOf: aside.appendingPathComponent("Book.m4b")) == fresh)
+}
+
 @Test func unmendPutsBackRenamesAndReencodeTogether() async throws {
     let dir = try makeFolder()
     let log = TrashLog()
