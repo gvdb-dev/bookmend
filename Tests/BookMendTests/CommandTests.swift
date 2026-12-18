@@ -94,7 +94,7 @@ private func runUnmend(_ args: [String], _ log: TrashLog, trash: ((URL) throws -
     #expect(r.code == 2)
     #expect(r.out.isEmpty)
     #expect(r.err.contains("--frobnicate"))
-    #expect(run(["--version"]).out == "bookmend 0.2.0\n")
+    #expect(run(["--version"]).out == "bookmend 0.2.1\n")
     #expect(run(["--help"]).code == 0)
 }
 
@@ -284,7 +284,7 @@ private func runUnmend(_ args: [String], _ log: TrashLog, trash: ((URL) throws -
         p.waitUntilExit()
         return (p.terminationStatus, String(decoding: data, as: UTF8.self))
     }
-    #expect(try exec(["--version"]) == (0, "bookmend 0.2.0\n"))
+    #expect(try exec(["--version"]) == (0, "bookmend 0.2.1\n"))
     #expect(try exec(["listen", url.path]).0 == 1)
     #expect(try exec(["mend", url.path]).0 == 0)
     let undoBytes = try Data(contentsOf: undoURL(url))
@@ -513,7 +513,7 @@ private func unfinishedMend(in folder: URL) throws -> (url: URL, original: Data)
 @Test func versionIs020() throws {
     let r = run(["--version"])
     #expect(r.code == 0)
-    #expect(r.out == "bookmend 0.2.0\n")
+    #expect(r.out == "bookmend 0.2.1\n")
 }
 
 @Test func checkOfLooseLibraryReportsNoParts() throws {
