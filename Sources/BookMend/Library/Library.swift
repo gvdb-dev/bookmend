@@ -69,10 +69,15 @@ public enum Library {
             walker.problems.append((url.path, "not an .m4b, .m4a or .mp3 file"))
         }
         let books = walker.books.sorted { pathLess($0.files[0], $1.files[0]) }
-        let bytes = books.reduce(0) { total, book in
-            book.files.reduce(total) { $0 + (walker.sizes[$1] ?? (try? FileIdentity($1).size) ?? 0) }
+        return LibraryWalk(books: books, problems: walker.problems, bytes: bytes(of: books, listed: walker.sizes),
+                           completed: !walker.stopped)
+    }
+
+    /// Total bytes of the books' files: the listed size of each, else the size read from the file.
+    static func bytes(of books: [Book], listed: [URL: Int]) -> Int {
+        books.reduce(0) { total, book in
+            book.files.reduce(total) { $0 + (listed[$1] ?? (try? FileIdentity($1).size) ?? 0) }
         }
-        return LibraryWalk(books: books, problems: walker.problems, bytes: bytes, completed: !walker.stopped)
     }
 
     /// An audio file by its name. The original kept beside a re-encoded file is not a book's file.
@@ -94,7 +99,7 @@ public enum Library {
 struct FolderEntries {
     var files: [URL] = []
     var folders: [URL] = []
-    /// The size of each of `files`, as listed.
+    /// The size of each of `files` the listing gave.
     var sizes: [URL: Int] = [:]
 
     private static let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
@@ -118,9 +123,14 @@ struct FolderEntries {
             } else if values.isRegularFile == true, Library.isAudio(name) {
                 let url = folder.appendingPathComponent(name, isDirectory: false)
                 files.append(url)
-                sizes[url] = values.fileSize ?? 0
+                record(size: values.fileSize, of: url)
             }
         }
+    }
+
+    /// Keeps a listed size. None is kept when the listing gives none, so it is read from the file.
+    mutating func record(size: Int?, of url: URL) {
+        sizes[url] = size
     }
 }
 

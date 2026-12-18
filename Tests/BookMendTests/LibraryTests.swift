@@ -298,3 +298,16 @@ private func progressLibrary() throws -> URL {
     #expect(!walk.completed)
     #expect(walk.books.isEmpty)
 }
+
+@Test func aSizeTheListingDoesNotGiveIsReadFromTheFile() throws {
+    let folder = try makeFolder()
+    let url = try m4b(folder, "A.m4b", album: "A")
+    var entries = try FolderEntries(folder)
+    #expect(entries.sizes[url] == (try FileIdentity(url).size))
+    // A file system that reports no size: nothing is stored, so the walk reads the file, as 0.2.1 did.
+    entries.record(size: nil, of: url)
+    #expect(entries.sizes[url] == nil)
+    let book = Book(root: url, files: [url])
+    #expect(Library.bytes(of: [book], listed: entries.sizes) == (try FileIdentity(url).size))
+    #expect(Library.bytes(of: [book], listed: [url: 7]) == 7)
+}
