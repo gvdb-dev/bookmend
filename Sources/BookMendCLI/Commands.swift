@@ -425,7 +425,8 @@ final class Runner {
         do {
             try Reencode.revert(item.url)
             say("\(name): put back the original from before the re-encode")
-            let note = explicit ? nil : "the re-encoded copy is in the Trash"
+            // It may be a fresh copy, not the re-encode: it is named by where it was.
+            let note = explicit ? nil : "the file that was at \(item.url.lastPathComponent) is in the Trash"
             if let note { say("\(name): \(note)") }
             unmendReports.append(UnmendReport(file: name, unmended: true, note: note))
             return .done

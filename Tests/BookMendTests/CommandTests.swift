@@ -590,7 +590,7 @@ private func unfinishedMend(in folder: URL) throws -> (url: URL, original: Data)
     let back = runUnmend([dir.path], log)
     #expect(back.code == 0)
     #expect(back.lines.contains("\(odd.path): put back the original from before the re-encode"))
-    #expect(back.lines.contains("\(odd.path): the re-encoded copy is in the Trash"))
+    #expect(back.lines.contains("\(odd.path): the file that was at 02.m4a is in the Trash"))
     #expect(try Data(contentsOf: odd) == oddBytes)
     #expect(!FileManager.default.fileExists(atPath: kept.path))
     // Found by a walk, the file that was there goes to the Trash, not away.
@@ -621,7 +621,7 @@ private func unfinishedMend(in folder: URL) throws -> (url: URL, original: Data)
     let r = runUnmend([dir.path], log)
     #expect(r.code == 0, "\(r.out)")
     #expect(r.lines == ["\(current.path): put back the original from before the re-encode",
-                        "\(current.path): the re-encoded copy is in the Trash"])
+                        "\(current.path): the file that was at Book.m4b is in the Trash"])
     #expect(try Data(contentsOf: current) == original)
     #expect(try log.urls.map { try Data(contentsOf: $0) } == [fresh])
 }
