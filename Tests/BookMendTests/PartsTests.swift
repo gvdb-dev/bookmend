@@ -382,6 +382,7 @@ private struct Injected: Error {}
     #expect(trashed.count == 2)
     #expect(!message.contains("Everything was put back"), "\(message)")
     #expect(message.contains("The undo file of 03 b again.mp3 was not put back"), "\(message)")
+    #expect(message.contains("Move or remove the file at 03 b again.mp3.bookmend-undo.json, then unmend again."), "\(message)")
     #expect(message.contains("The undo file is kept"), "\(message)")
     // The parts are back; the undo file of the copy is still in the Trash, and the journal says where.
     #expect(try names(dir) == ["01 a.mp3", "02 b.mp3", "03 b again.mp3", "03 b again.mp3.bookmend-undo.json"])

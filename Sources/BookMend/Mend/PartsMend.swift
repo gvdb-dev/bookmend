@@ -503,7 +503,9 @@ extension Mender {
                 // as a file of its own, so the undo can still bring it back.
                 let stays = PartsUndoFile.Trashed(name: t.name + sidecarSuffix, trashURL: text)
                 if exists(t.name + sidecarSuffix) {
-                    notes.append("The undo file of \(t.name) was not put back: a file with that name is already in the folder.")
+                    // The journal keeps it until the name is free, so the user is told how to free it.
+                    notes.append("The undo file of \(t.name) was not put back: a file with that name is already in the folder. "
+                                 + "Move or remove the file at \(t.name + sidecarSuffix), then unmend again.")
                     remaining.trashed.append(stays)
                 } else {
                     do { try fm.moveItem(at: side, to: url(t.name + sidecarSuffix)) } catch {
