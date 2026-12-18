@@ -385,3 +385,21 @@ private func chunkBytes(_ url: URL) throws -> [[Data]] {
     #expect(outcome.refused.count == 1 && outcome.refused[0].0 == .wrongLength)
     #expect(try topTypes(url).prefix(2).elementsEqual(["ftyp", "moov"]))
 }
+
+// MARK: Crafted files
+
+@Test func aStatedLengthTooLongToCountIsAWrongLength() throws {
+    let url = try aac(seconds: 3)
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Fixtures.moveIndexToEnd(url)
+    try Fixtures.setWideMovieHeader(url, timescale: 1, duration: .max)
+    let found = try QuickCheck.findings(for: url)
+    let wrong = try #require(found.first { $0.fault == .wrongLength })
+    #expect(wrong.detail == "says ?:??:??, sound is 0:00:03")
+}
+
+@Test func aClockOfTimesThatCannotBeCountedIsUnknown() {
+    #expect(Finding.clock(3725.9) == "1:02:05")
+    #expect(Finding.clock(-4) == "0:00:00")
+    for t in [Double.infinity, -.infinity, .nan, 1.8e19, Double(Int.max)] { #expect(Finding.clock(t) == "?:??:??", "\(t)") }
+}

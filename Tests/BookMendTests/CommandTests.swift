@@ -781,3 +781,8 @@ private func discBook(in dir: URL) throws -> URL {
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == before.keys.sorted())
     for (name, data) in before { #expect(try Data(contentsOf: dir.appendingPathComponent(name)) == data, "\(name)") }
 }
+
+@Test func aTimeThatCannotBeCountedIsShownAsUnknown() {
+    #expect(BookMendCLI.clock(3725.9) == "1:02:05")
+    for t in [Double.infinity, .nan, 1.8e19] { #expect(BookMendCLI.clock(t) == "?:??:??", "\(t)") }
+}

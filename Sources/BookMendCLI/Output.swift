@@ -65,8 +65,9 @@ func jsonText<T: Encodable>(_ value: T) -> String? {
     return String(decoding: data, as: UTF8.self) + "\n"
 }
 
+/// Hours, minutes and seconds; "?:??:??" for a time that cannot be counted.
 func clock(_ seconds: Double) -> String {
-    let t = Int(max(0, seconds))
+    guard seconds.isFinite, let t = Int(exactly: max(0, seconds).rounded(.towardZero)) else { return "?:??:??" }
     return String(format: "%d:%02d:%02d", t / 3600, t % 3600 / 60, t % 60)
 }
 
