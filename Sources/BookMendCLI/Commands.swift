@@ -29,6 +29,8 @@ final class Runner {
     var exitCode: Int32 = 0
     var reports: [FileReport] = []
     var unmendReports: [UnmendReport] = []
+    /// Sends a file to the Trash and says where it went. Tests stand in for the Trash here.
+    var moveToTrash: (URL) throws -> URL? = Runner.trash
 
     init(_ options: Options, _ console: Console) {
         self.options = options
@@ -329,6 +331,12 @@ final class Runner {
 
     // MARK: unmend
 
+    static func trash(_ url: URL) throws -> URL? {
+        var trashed: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+        return trashed as URL?
+    }
+
     func unmend() {
         // Undone in the reverse of the order a mend works in. A part is re-encoded after it is
         // renamed, so its kept original goes by its new name: re-encodes are put back first.
@@ -336,10 +344,11 @@ final class Runner {
         // Then the mends of single files, and after each a re-encode made before that mend.
         let first = walk(options.paths, books: false)
         for p in first.problems { problem(p.path, p.reason) }
+        let given = Set(options.paths)
         var reverted: Set<String> = []
         each(first.files) { item in
             // A file whose mend is still to be undone is not done yet.
-            switch revertReencode(item) {
+            switch revertReencode(item, explicit: given.contains(item.display)) {
             case .failed: reverted.insert(item.url.standardizedFileURL.path)
             case .done where !FileManager.default.fileExists(atPath: undoFileURL(for: item.url).path):
                 reverted.insert(item.url.standardizedFileURL.path)
@@ -350,10 +359,10 @@ final class Runner {
             for journal in Mender.partsJournals(in: folder.url) { unmendJournal(journal, name: folder.display) }
         }
         let second = walk(options.paths, books: false)
-        let given = Set(options.paths)
         each(second.files.filter { !reverted.contains($0.url.standardizedFileURL.path) }) {
-            unmendFile($0, explicit: given.contains($0.display))
-            _ = revertReencode($0)
+            let explicit = given.contains($0.display)
+            unmendFile($0, explicit: explicit)
+            _ = revertReencode($0, explicit: explicit)
         }
     }
 
@@ -380,7 +389,11 @@ final class Runner {
     /// Puts back the original of a re-encoded file, one with a kept original. When the file has
     /// an undo file too, only when the kept original is the file that mend left (the mend came
     /// first), so the mend can be undone next. `.failed` when trying failed and was reported.
-    private func revertReencode(_ item: Item) -> Reverted {
+    ///
+    /// Nothing says the file at the name is the re-encoded one: a fresh copy may have been put
+    /// there since. Named by the user (`explicit`), it is replaced. Found in a folder, it goes to
+    /// the Trash first, and when it cannot, nothing is changed.
+    private func revertReencode(_ item: Item, explicit: Bool) -> Reverted {
         let fm = FileManager.default
         let kept = Reencode.keptURL(for: item.url)
         guard fm.fileExists(atPath: kept.path) else { return .none }
@@ -391,16 +404,39 @@ final class Runner {
                   let keptHash = try? SafeUpdate.sha256(of: kept), keptHash == record.sha256After else { return .none }
         }
         let name = item.display
+        func refuse(_ why: String) -> Reverted {
+            say("\(name): not unmended: \(why)")
+            unmendReports.append(UnmendReport(file: name, unmended: false, note: why))
+            raise(1)
+            return .failed
+        }
+        // Refused here, before anything goes to the Trash.
+        var info = stat()
+        guard lstat(kept.path, &info) == 0 else { return refuse(reason(Reencode.RevertError.noOriginal(kept.path))) }
+        guard info.st_mode & S_IFMT == S_IFREG else { return refuse(reason(Reencode.RevertError.notAFile(kept.path))) }
+        var trashed: URL?
+        if !explicit {
+            do { trashed = try moveToTrash(item.url) } catch {
+                return refuse("the file at \(item.url.lastPathComponent) could not be moved to the Trash, so nothing was changed")
+            }
+        }
         do {
             try Reencode.revert(item.url)
             say("\(name): put back the original from before the re-encode")
-            unmendReports.append(UnmendReport(file: name, unmended: true, note: nil))
+            let note = explicit ? nil : "the re-encoded copy is in the Trash"
+            if let note { say("\(name): \(note)") }
+            unmendReports.append(UnmendReport(file: name, unmended: true, note: note))
             return .done
         } catch {
-            say("\(name): not unmended: \(reason(error))")
-            unmendReports.append(UnmendReport(file: name, unmended: false, note: reason(error)))
-            raise(1)
-            return .failed
+            var why = reason(error)
+            if let trashed {
+                do { try fm.moveItem(at: trashed, to: item.url) } catch {
+                    why += " The file that was at \(item.url.lastPathComponent) is in the Trash at \(trashed.path)."
+                }
+            } else if !explicit {
+                why += " The file that was at \(item.url.lastPathComponent) is in the Trash."
+            }
+            return refuse(why)
         }
     }
 
