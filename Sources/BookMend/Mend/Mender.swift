@@ -36,6 +36,10 @@ public enum Mender {
     ///
     /// With `.reencode` in `only`, this blocks for the whole re-encode, as `Reencode.reencode`
     /// does: call it from a plain thread, not from an actor or the cooperative pool.
+    ///
+    /// With `.silence` in `only` and no `listen`, every packet is decoded first, as
+    /// `ListenThrough.findings` does, also with `dryRun`: several seconds for a long book. Pass
+    /// the listen result already made, or leave `.silence` out, to plan in a fraction of a second.
     public static func mend(
         _ url: URL,
         only: Set<Mend> = Set(Mend.allCases).subtracting([.reencode, .parts]),
