@@ -629,19 +629,40 @@ private struct Injected: Error {}
     }
 }
 
-@Test func journalTrashPlacesAreTheTrashOnly() {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    let uid = getuid()
-    let good = ["\(home)/.Trash/02 b.mp3", "\(home)/.Trash/02 b 2.mp3", "/Volumes/Books/.Trashes/\(uid)/02 b.mp3"]
-    for path in good {
-        #expect(PartsUndoFile.inTrash(URL(fileURLWithPath: path).absoluteString, like: "02 b.mp3"), "\(path)")
+/// The user's home folder, as the system's user records give it.
+private func userHome() -> String {
+    getpwuid(getuid()).flatMap { $0.pointee.pw_dir.map { String(cString: $0) } } ?? NSHomeDirectory()
+}
+
+@Test func journalTrashPlacesAreTheTrashesTheSystemNames() {
+    let home = userHome()
+    let homeTrash = "\(home)/.Trash", iCloudTrash = "\(home)/Library/Mobile Documents/.Trash"
+    let trashes = [iCloudTrash, homeTrash]
+    func inTrash(_ path: String, _ name: String = "02 b.mp3") -> Bool {
+        PartsUndoFile.inTrash(URL(fileURLWithPath: path).absoluteString, like: name, trashes: trashes)
     }
-    #expect(PartsUndoFile.inTrash(URL(fileURLWithPath: "\(home)/.Trash/a.mp3.bookmend-undo 2.json").absoluteString,
-                                  like: "a.mp3.bookmend-undo.json"))
-    let bad = ["\(home)/02 b.mp3", "\(home)/.Trash/sub/02 b.mp3", "\(home)/.Trash/02 b.m4a", "/tmp/.Trash/02 b.mp3",
-               "/Volumes/Books/.Trashes/\(uid + 1)/02 b.mp3", "/Volumes/Books/.Trashes/02 b.mp3"]
-    for path in bad {
-        #expect(!PartsUndoFile.inTrash(URL(fileURLWithPath: path).absoluteString, like: "02 b.mp3"), "\(path)")
+    // The Trash may rename a file, keeping its extension.
+    for path in ["\(homeTrash)/02 b.mp3", "\(homeTrash)/02 b 2.mp3", "\(homeTrash)/02 b 15-21-53-781.mp3",
+                 "\(iCloudTrash)/02 b.mp3"] {
+        #expect(inTrash(path), "\(path)")
+    }
+    #expect(inTrash("\(iCloudTrash)/a.mp3.bookmend-undo 2.json", "a.mp3.bookmend-undo.json"))
+    for path in ["\(home)/02 b.mp3", "\(homeTrash)/sub/02 b.mp3", "\(homeTrash)/02 b.m4a", "/tmp/.Trash/02 b.mp3",
+                 "\(home)/Library/.Trash/02 b.mp3", "\(home)/Music/.Trash/02 b.mp3"] {
+        #expect(!inTrash(path), "\(path)")
+    }
+}
+
+@Test func theTrashOfAFolderIsTheOneTheSystemNames() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    func resolved(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().path }
+    let home = userHome()
+    #expect(PartsUndoFile.trashFolders(for: dir).contains(resolved("\(home)/.Trash")))
+    // A book in iCloud Drive has the iCloud Drive Trash, where the system puts its files.
+    let iCloud = URL(fileURLWithPath: "\(home)/Library/Mobile Documents/com~apple~CloudDocs")
+    if FileManager.default.fileExists(atPath: iCloud.path) {
+        #expect(PartsUndoFile.trashFolders(for: iCloud).contains(resolved("\(home)/Library/Mobile Documents/.Trash")))
     }
 }
 

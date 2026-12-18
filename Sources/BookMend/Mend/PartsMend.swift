@@ -116,20 +116,38 @@ struct PartsUndoFile: Codable, Equatable {
 
     /// True when every file the journal says is in the Trash is one the undo may bring back: a
     /// part (an audio file) or a part's undo file, each in a Trash and of the same kind as its name.
-    var trashIsSafe: Bool {
-        trashed.allSatisfy { t in
+    func trashIsSafe(in folder: URL) -> Bool {
+        let trashes = Self.trashFolders(for: folder)
+        return trashed.allSatisfy { t in
             // A part, or the undo file of one that came back without it.
             let part = t.name.hasSuffix(Mender.sidecarSuffix) ? String(t.name.dropLast(Mender.sidecarSuffix.count)) : t.name
             return Parts.extensions.contains((part as NSString).pathExtension.lowercased())
-                && t.trashURL.map { Self.inTrash($0, like: t.name) } != false
-                && t.sidecarTrashURL.map { Self.inTrash($0, like: t.name + Mender.sidecarSuffix) } != false
+                && t.trashURL.map { Self.inTrash($0, like: t.name, trashes: trashes) } != false
+                && t.sidecarTrashURL.map { Self.inTrash($0, like: t.name + Mender.sidecarSuffix, trashes: trashes) } != false
         }
     }
 
-    /// True when `text` is a file URL of a file directly in the user's Trash (`~/.Trash`) or in
-    /// a volume's Trash for this user (`.Trashes/<uid>`), with the extension of `name`. The Trash
-    /// may have renamed the file ("a 2.mp3"), but not changed its kind.
-    static func inTrash(_ text: String, like name: String) -> Bool {
+    /// The Trash folders a part of a book in `folder` can be sent to: the one the system names
+    /// for that place (`~/.Trash`, iCloud Drive's own, or a volume's `.Trashes/<uid>`), and the
+    /// user's own `~/.Trash`, from the user records, which is the real one inside a sandbox too.
+    /// Paths are resolved, so a linked home compares as itself.
+    static func trashFolders(for folder: URL) -> [String] {
+        var out: [URL] = []
+        if let named = try? FileManager.default.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: folder, create: false) {
+            out.append(named)
+        }
+        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+            out.append(URL(fileURLWithPath: String(cString: dir)).appendingPathComponent(".Trash"))
+        }
+        return out.map(resolved)
+    }
+
+    private static func resolved(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
+
+    /// True when `text` is a file URL of a file directly in one of `trashes` (or in a volume's
+    /// Trash for this user, `.Trashes/<uid>`), with the extension of `name`. The Trash may have
+    /// renamed the file ("a 2.mp3"), but not changed its kind.
+    static func inTrash(_ text: String, like name: String, trashes: [String]) -> Bool {
         guard let url = URL(string: text), url.isFileURL else { return false }
         let parts = url.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 3, parts.first == "", !parts.dropFirst().contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
@@ -137,16 +155,7 @@ struct PartsUndoFile: Codable, Equatable {
         guard url.pathExtension.lowercased() == (name as NSString).pathExtension.lowercased() else { return false }
         let folder = parts.dropLast()
         if folder.last == String(getuid()), folder.dropLast().last == ".Trashes" { return true }
-        guard folder.last == ".Trash" else { return false }
-        let home = folder.dropLast().joined(separator: "/")
-        return homes.contains(home)
-    }
-
-    /// The user's home folder, and in a sandbox the app's own home too.
-    private static var homes: Set<String> {
-        var out: Set<String> = [NSHomeDirectory(), FileManager.default.homeDirectoryForCurrentUser.path]
-        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir { out.insert(String(cString: dir)) }
-        return Set(out.map { ($0 as NSString).standardizingPath })
+        return trashes.contains(resolved(url.deletingLastPathComponent()))
     }
 }
 
@@ -537,7 +546,7 @@ extension Mender {
             throw PartsError.failed("There is no readable undo file in this folder.")
         }
         guard record.isSafe else { throw PartsError.failed("The undo file names a file outside its folder, so nothing was changed.") }
-        guard record.trashIsSafe else {
+        guard record.trashIsSafe(in: url.deletingLastPathComponent()) else {
             throw PartsError.failed("The undo file names a file in the Trash that cannot be one of the parts, so nothing was changed.")
         }
         return record
