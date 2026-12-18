@@ -114,17 +114,13 @@ struct PartsUndoFile: Codable, Equatable {
         } && trashed.allSatisfy { safe($0.name) } && (book ?? []).allSatisfy(safe)
     }
 
-    /// True when every file the journal says is in the Trash is one the undo may bring back: a
-    /// part (an audio file) or a part's undo file, each in a Trash and of the same kind as its name.
-    func trashIsSafe(in folder: URL) -> Bool {
-        let trashes = Self.trashFolders(for: folder)
-        return trashed.allSatisfy { t in
-            // A part, or the undo file of one that came back without it.
-            let part = t.name.hasSuffix(Mender.sidecarSuffix) ? String(t.name.dropLast(Mender.sidecarSuffix.count)) : t.name
-            return Parts.extensions.contains((part as NSString).pathExtension.lowercased())
-                && t.trashURL.map { Self.inTrash($0, like: t.name, trashes: trashes) } != false
-                && t.sidecarTrashURL.map { Self.inTrash($0, like: t.name + Mender.sidecarSuffix, trashes: trashes) } != false
-        }
+    /// True when the file at `text` is one the undo may bring back as `name`: `name` is a part
+    /// (an audio file) or a part's undo file, and `text` is a place in one of `trashes` of the
+    /// same kind. Checked for each entry, so a place that fails (planted, or a drive that came
+    /// back under another name) is never moved, and the rest of the journal is still undone.
+    static func canBringBack(_ text: String, as name: String, trashes: [String]) -> Bool {
+        let part = name.hasSuffix(Mender.sidecarSuffix) ? String(name.dropLast(Mender.sidecarSuffix.count)) : name
+        return Parts.extensions.contains((part as NSString).pathExtension.lowercased()) && inTrash(text, like: name, trashes: trashes)
     }
 
     /// The Trash folders a part of a book in `folder` can be sent to: the one the system names
@@ -477,6 +473,12 @@ extension Mender {
             stranded.append("\(r.from) was not put back and stays as \(where_), because the name \(r.from) is now used by another file")
         }
 
+        let trashes = PartsUndoFile.trashFolders(for: folder)
+        func notFromThere(_ name: String, _ text: String) {
+            let place = URL(string: text).flatMap { $0.isFileURL ? $0.path : nil } ?? text
+            notes.append("\(name) was not brought back from \(place), because that is not the Trash for this folder. "
+                         + "It stays in the undo file.")
+        }
         for t in record.trashed {
             if t.trashURL == nil, let note = t.note {
                 notes.append("\(t.name) was \(note), so it was not put back.")
@@ -484,6 +486,11 @@ extension Mender {
                 continue
             }
             guard let text = t.trashURL else { continue }  // never trashed
+            guard PartsUndoFile.canBringBack(text, as: t.name, trashes: trashes) else {
+                notFromThere(t.name, text)
+                remaining.trashed.append(t)
+                continue
+            }
             guard let from = URL(string: text), fm.fileExists(atPath: from.path) else {
                 notes.append("\(t.name) is no longer in the Trash, so it was not put back.")
                 continue
@@ -498,20 +505,26 @@ extension Mender {
                 remaining.trashed.append(t)
                 continue
             }
-            if let text = t.sidecarTrashURL, let side = URL(string: text), fm.fileExists(atPath: side.path) {
-                // The part is back. Its undo file, when it cannot follow, stays in the journal
-                // as a file of its own, so the undo can still bring it back.
-                let stays = PartsUndoFile.Trashed(name: t.name + sidecarSuffix, trashURL: text)
-                if exists(t.name + sidecarSuffix) {
-                    // The journal keeps it until the name is free, so the user is told how to free it.
-                    notes.append("The undo file of \(t.name) was not put back: a file with that name is already in the folder. "
-                                 + "Move or remove the file at \(t.name + sidecarSuffix), then unmend again.")
+            // The part is back. Its undo file, when it cannot follow, stays in the journal as a
+            // file of its own, so the undo can still bring it back.
+            guard let text = t.sidecarTrashURL else { continue }
+            let sideName = t.name + sidecarSuffix
+            let stays = PartsUndoFile.Trashed(name: sideName, trashURL: text)
+            guard PartsUndoFile.canBringBack(text, as: sideName, trashes: trashes) else {
+                notFromThere(sideName, text)
+                remaining.trashed.append(stays)
+                continue
+            }
+            guard let side = URL(string: text), fm.fileExists(atPath: side.path) else { continue }
+            if exists(sideName) {
+                // The journal keeps it until the name is free, so the user is told how to free it.
+                notes.append("The undo file of \(t.name) was not put back: a file with that name is already in the folder. "
+                             + "Move or remove the file at \(sideName), then unmend again.")
+                remaining.trashed.append(stays)
+            } else {
+                do { try fm.moveItem(at: side, to: url(sideName)) } catch {
+                    notes.append("The undo file of \(t.name) could not be put back: \(reason(error))")
                     remaining.trashed.append(stays)
-                } else {
-                    do { try fm.moveItem(at: side, to: url(t.name + sidecarSuffix)) } catch {
-                        notes.append("The undo file of \(t.name) could not be put back: \(reason(error))")
-                        remaining.trashed.append(stays)
-                    }
                 }
             }
         }
@@ -529,7 +542,8 @@ extension Mender {
         try fm.moveItem(at: source, to: target)
     }
 
-    /// A journal of version 2 or 3, its paths inside its folder and its Trash places in a Trash.
+    /// A journal of version 2 or 3, its paths inside its folder. Its Trash places are checked
+    /// one by one when the undo runs.
     static func readJournal(_ url: URL) throws -> PartsUndoFile {
         struct Version: Decodable { var version: Int }
         let data: Data
@@ -546,9 +560,6 @@ extension Mender {
             throw PartsError.failed("There is no readable undo file in this folder.")
         }
         guard record.isSafe else { throw PartsError.failed("The undo file names a file outside its folder, so nothing was changed.") }
-        guard record.trashIsSafe(in: url.deletingLastPathComponent()) else {
-            throw PartsError.failed("The undo file names a file in the Trash that cannot be one of the parts, so nothing was changed.")
-        }
         return record
     }
 

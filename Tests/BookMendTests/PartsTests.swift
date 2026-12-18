@@ -603,31 +603,79 @@ private struct Injected: Error {}
     let partInTrash = try #require(moved as URL?)
     inTrash.append(partInTrash)
 
-    let refused = PartsError.failed("The undo file names a file in the Trash that cannot be one of the parts, so nothing was changed.")
     let journal = dir.appendingPathComponent(".bookmend-parts-undo.json")
-    let genuine = PartsUndoFile.Trashed(name: "02 b.mp3", trashURL: partInTrash.absoluteString)
-    let planted: [[PartsUndoFile.Trashed]] = [
-        [.init(name: "stolen.mp3", trashURL: outside.absoluteString)],
+    func notice(_ name: String, _ place: String) -> String {
+        "\(name) was not brought back from \(place), because that is not the Trash for this folder. It stays in the undo file."
+    }
+    // Each place that is not a Trash is left alone, with a note, and stays in the journal.
+    let planted: [(PartsUndoFile.Trashed, String)] = [
+        (.init(name: "stolen.mp3", trashURL: outside.absoluteString), outside.path),
         // Inside the Trash, but not the part's kind of file.
-        [.init(name: "stolen.mp3", trashURL: noteInTrash.absoluteString)],
-        [.init(name: "stolen.txt", trashURL: noteInTrash.absoluteString)],
+        (.init(name: "stolen.mp3", trashURL: noteInTrash.absoluteString), noteInTrash.path),
+        (.init(name: "stolen.txt", trashURL: noteInTrash.absoluteString), noteInTrash.path),
         // A way out of the Trash, and a URL that is not a file.
-        [.init(name: "stolen.mp3", trashURL: partInTrash.deletingLastPathComponent().absoluteString + "../x.mp3")],
-        [.init(name: "stolen.mp3", trashURL: "https://example.com/.Trash/x.mp3")],
-        // An undo file that is not one.
-        [.init(name: "02 b.mp3", trashURL: partInTrash.absoluteString, sidecar: true, sidecarTrashURL: outside.absoluteString)],
-        // One good entry does not let the rest through: nothing comes back.
-        [genuine, .init(name: "stolen.mp3", trashURL: outside.absoluteString)],
+        (.init(name: "stolen.mp3", trashURL: partInTrash.deletingLastPathComponent().absoluteString + "../x.mp3"),
+         partInTrash.deletingLastPathComponent().path + "/../x.mp3"),
+        (.init(name: "stolen.mp3", trashURL: "https://example.com/.Trash/x.mp3"), "https://example.com/.Trash/x.mp3"),
     ]
-    for trashed in planted {
-        let record = PartsUndoFile(tempID: "abc123", phase: .planned, renames: [], trashed: trashed)
+    for (entry, place) in planted {
+        let record = PartsUndoFile(tempID: "abc123", phase: .planned, renames: [], trashed: [entry])
         try JSONEncoder().encode(record).write(to: journal)
-        #expect(throws: refused, "\(trashed)") { try Mender.unmendParts(in: dir) }
+        #expect(try Mender.unmendParts(in: dir) == [notice(entry.name, place)], "\(entry)")
         #expect(try names(dir) == ["01 a.mp3"])
         #expect(FileManager.default.fileExists(atPath: outside.path))
+        #expect(FileManager.default.fileExists(atPath: noteInTrash.path))
         #expect(FileManager.default.fileExists(atPath: partInTrash.path))
-        #expect(FileManager.default.fileExists(atPath: journal.path))
+        #expect(try Mender.readJournal(journal).trashed == [entry])
     }
+
+    // A genuine entry beside a planted one still comes back; the planted one does not.
+    let genuine = PartsUndoFile.Trashed(name: "02 b.mp3", trashURL: partInTrash.absoluteString)
+    let stolen = PartsUndoFile.Trashed(name: "stolen.mp3", trashURL: outside.absoluteString)
+    try JSONEncoder().encode(PartsUndoFile(tempID: "abc123", phase: .planned, renames: [], trashed: [genuine, stolen]))
+        .write(to: journal)
+    #expect(try Mender.unmendParts(in: dir) == [notice("stolen.mp3", outside.path)])
+    #expect(try names(dir) == ["01 a.mp3", "02 b.mp3"])
+    #expect(FileManager.default.fileExists(atPath: outside.path))
+    #expect(try Mender.readJournal(journal).trashed == [stolen])
+
+    // An undo file that is not one: the part comes back, the outside file stays where it is.
+    let third = try mp3(outsideDir, "03 c.mp3", frames: 50, track: "3")
+    try FileManager.default.trashItem(at: third, resultingItemURL: &moved)
+    let thirdInTrash = try #require(moved as URL?)
+    inTrash.append(thirdInTrash)
+    let side = PartsUndoFile.Trashed(name: "03 c.mp3", trashURL: thirdInTrash.absoluteString, sidecar: true,
+                                     sidecarTrashURL: outside.absoluteString)
+    try JSONEncoder().encode(PartsUndoFile(tempID: "abc123", phase: .planned, renames: [], trashed: [side])).write(to: journal)
+    #expect(try Mender.unmendParts(in: dir) == [notice("03 c.mp3.bookmend-undo.json", outside.path)])
+    #expect(try names(dir) == ["01 a.mp3", "02 b.mp3", "03 c.mp3"])
+    #expect(FileManager.default.fileExists(atPath: outside.path))
+    #expect(try Mender.readJournal(journal).trashed
+        == [.init(name: "03 c.mp3.bookmend-undo.json", trashURL: outside.absoluteString)])
+}
+
+@Test func aJournalWhoseVolumeTrashIsGoneStillPutsTheNamesBack() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "1 - B.mp3", frames: 11, track: "2")
+    try mp3(dir, "2 - A.mp3", frames: 12, track: "1")
+    let out = try Mender.mendParts(in: dir, order: .tracks, dryRun: false)
+    #expect(!out.renames.isEmpty)
+    // The drive the copy went to has come back under another name, or the book has moved.
+    let gone = "/Volumes/Books-\(UUID().uuidString)/.Trashes/\(getuid())/3 - C.mp3"
+    let journal = try #require(out.undoFile)
+    var record = try Mender.readJournal(journal)
+    let entry = PartsUndoFile.Trashed(name: "3 - C.mp3", trashURL: URL(fileURLWithPath: gone).absoluteString)
+    record.trashed = [entry]
+    try JSONEncoder().encode(record).write(to: journal)
+
+    let notes = try Mender.unmendParts(in: dir)
+    #expect(notes == ["3 - C.mp3 was not brought back from \(gone), because that is not the Trash for this folder. "
+        + "It stays in the undo file."])
+    #expect(try names(dir) == ["1 - B.mp3", "2 - A.mp3"])
+    let left = try Mender.readJournal(journal)
+    #expect(left.renames.isEmpty)
+    #expect(left.trashed == [entry])
 }
 
 /// The user's home folder, as the system's user records give it.
