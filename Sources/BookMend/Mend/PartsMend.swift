@@ -115,10 +115,12 @@ struct PartsUndoFile: Codable, Equatable {
     }
 
     /// True when every file the journal says is in the Trash is one the undo may bring back: a
-    /// part (an audio file) or its undo file, each in a Trash and of the same kind as its name.
+    /// part (an audio file) or a part's undo file, each in a Trash and of the same kind as its name.
     var trashIsSafe: Bool {
         trashed.allSatisfy { t in
-            Parts.extensions.contains((t.name as NSString).pathExtension.lowercased())
+            // A part, or the undo file of one that came back without it.
+            let part = t.name.hasSuffix(Mender.sidecarSuffix) ? String(t.name.dropLast(Mender.sidecarSuffix.count)) : t.name
+            return Parts.extensions.contains((part as NSString).pathExtension.lowercased())
                 && t.trashURL.map { Self.inTrash($0, like: t.name) } != false
                 && t.sidecarTrashURL.map { Self.inTrash($0, like: t.name + Mender.sidecarSuffix) } != false
         }
@@ -337,12 +339,20 @@ extension Mender {
         } catch {
             let why = (error as? PartsError)?.errorDescription ?? "The mend failed (\(Self.reason(error)))."
             let back = restore(record, in: folder)
-            if back.stranded.isEmpty, back.remaining.trashed.isEmpty {
-                try? fm.removeItem(at: undoURL)
-                throw (error as? PartsError) ?? PartsError.failed(why + " Everything was put back.")
+            var left = back.stranded + back.notes
+            // The undo file goes only when nothing is left for it to put back.
+            if back.remaining.renames.isEmpty, back.remaining.trashed.isEmpty {
+                do { try fm.removeItem(at: undoURL) } catch {
+                    left.append("the undo file \(undoURL.lastPathComponent) could not be removed (\(Self.reason(error))), "
+                                + "and lists files that are back")
+                }
+                if left.isEmpty { throw (error as? PartsError) ?? PartsError.failed(why + " Everything was put back.") }
+                throw PartsError.failed(why + " Not everything was put back: " + left.joined(separator: "; "))
             }
-            try? write(back.remaining, to: undoURL)
-            throw PartsError.rollbackFailed(why, back.stranded + back.notes)
+            do { try write(back.remaining, to: undoURL) } catch {
+                left.append("the undo file could not be brought up to date (\(Self.reason(error))), so it still lists files that are back")
+            }
+            throw PartsError.rollbackFailed(why, left)
         }
         return PartsOutcome(renames: renames, trashed: extras, undoFile: undoURL)
     }
@@ -481,12 +491,17 @@ extension Mender {
                 remaining.trashed.append(t)
                 continue
             }
-            if let side = t.sidecarTrashURL.flatMap({ URL(string: $0) }), fm.fileExists(atPath: side.path) {
+            if let text = t.sidecarTrashURL, let side = URL(string: text), fm.fileExists(atPath: side.path) {
+                // The part is back. Its undo file, when it cannot follow, stays in the journal
+                // as a file of its own, so the undo can still bring it back.
+                let stays = PartsUndoFile.Trashed(name: t.name + sidecarSuffix, trashURL: text)
                 if exists(t.name + sidecarSuffix) {
                     notes.append("The undo file of \(t.name) was not put back: a file with that name is already in the folder.")
+                    remaining.trashed.append(stays)
                 } else {
                     do { try fm.moveItem(at: side, to: url(t.name + sidecarSuffix)) } catch {
                         notes.append("The undo file of \(t.name) could not be put back: \(reason(error))")
+                        remaining.trashed.append(stays)
                     }
                 }
             }

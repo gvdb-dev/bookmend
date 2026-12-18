@@ -356,6 +356,47 @@ private struct Injected: Error {}
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == originals)
 }
 
+@Test func rollbackThatLeavesAnUndoFileInTheTrashSaysSoAndKeepsIt() throws {
+    let dir = try makeFolder()
+    var trashed: [URL] = []
+    defer { removeFromTrash(trashed); try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "01 a.mp3", frames: 30, track: "1")
+    try mp3(dir, "02 b.mp3", frames: 40, track: "2")
+    try mp3(dir, "03 b again.mp3", frames: 40, track: "2")
+    try sidecar(dir, "03 b again.mp3", "copy")
+    let journal = dir.appendingPathComponent(".bookmend-parts-undo.json")
+    var message = ""
+    do {
+        _ = try Mender.mendParts(in: dir, order: .tracks, dryRun: false) { stage in
+            if stage == .afterTrash {
+                let record = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: journal))
+                trashed += record.trashed.compactMap { $0.trashURL.flatMap { URL(string: $0) } }
+                trashed += record.trashed.compactMap { $0.sidecarTrashURL.flatMap { URL(string: $0) } }
+                // Something else takes the undo file's name before the rollback.
+                try sidecar(dir, "03 b again.mp3", "other")
+            }
+            if stage == .beforeFinal(1) { throw Injected() }
+        }
+        Issue.record("the mend did not fail")
+    } catch { message = (error as? PartsError)?.errorDescription ?? "\(error)" }
+    #expect(trashed.count == 2)
+    #expect(!message.contains("Everything was put back"), "\(message)")
+    #expect(message.contains("The undo file of 03 b again.mp3 was not put back"), "\(message)")
+    #expect(message.contains("The undo file is kept"), "\(message)")
+    // The parts are back; the undo file of the copy is still in the Trash, and the journal says where.
+    #expect(try names(dir) == ["01 a.mp3", "02 b.mp3", "03 b again.mp3", "03 b again.mp3.bookmend-undo.json"])
+    let record = try JSONDecoder().decode(PartsUndoFile.self, from: Data(contentsOf: journal))
+    #expect(record.renames.isEmpty)
+    #expect(record.trashed.map(\.name) == ["03 b again.mp3.bookmend-undo.json"])
+    #expect(record.trashed.first?.trashURL.flatMap { URL(string: $0) } == trashed.last)
+
+    // Once its name is free, the undo puts it back.
+    try FileManager.default.removeItem(at: dir.appendingPathComponent("03 b again.mp3.bookmend-undo.json"))
+    #expect(try Mender.unmendParts(in: dir).isEmpty)
+    #expect(text(dir, "03 b again.mp3.bookmend-undo.json") == "copy")
+    #expect(!FileManager.default.fileExists(atPath: journal.path))
+}
+
 @Test func interruptionAfterPhaseOneCanBeUndone() throws {
     let dir = try makeFolder()
     defer { cleanTrash(of: dir); try? FileManager.default.removeItem(at: dir) }
