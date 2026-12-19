@@ -13,8 +13,10 @@ struct Part {
     var name: String { url.lastPathComponent }
     let format: Format
     /// Seconds of sound.
-    let duration: Double
+    var duration: Double
     let number: TrackNumber
+    /// False when `duration` is a guess from the first bit rate (see `MP3Audio.Outline`).
+    let durationIsKnown: Bool
     /// Where the sound is in the file, in order: what is compared to find copies.
     let sound: [Range<Int>]
     /// Bytes of sound, to compare only files that can match.
@@ -45,7 +47,7 @@ public enum Parts {
             .filter { extensions.contains($0.pathExtension.lowercased()) }
             .filter { !$0.lastPathComponent.contains(".before-bookmend.") }  // an original kept by a re-encode
             .filter { url in
-                do { return try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true } catch {
+                do { return try FileCheck.values(of: url, [.isRegularFileKey]).isRegularFile == true } catch {
                     if FileCheck.saysMissing(error) { return false }  // gone since the listing
                     throw error
                 }
@@ -152,9 +154,12 @@ public enum Parts {
     static func load(_ url: URL, path: String? = nil) throws -> Part {
         try part(url, path: path ?? url.lastPathComponent) { f in
             let mp3 = try MP3Audio(f)
-            return (mp3.sampleRate, mp3.channels, frameRanges(mp3),
-                    Double(mp3.frames.count * (mp3.sampleRate >= 32000 ? 1152 : 576)) / Double(mp3.sampleRate))
+            return (mp3.sampleRate, mp3.channels, frameRanges(mp3), seconds(mp3), true)
         }
+    }
+
+    private static func seconds(_ mp3: MP3Audio) -> Double {
+        Double(mp3.frames.count * (mp3.sampleRate >= 32000 ? 1152 : 576)) / Double(mp3.sampleRate)
     }
 
     /// As `load`, but an MP3 file is not read through: see `MP3Audio.Outline` for what its sound
@@ -162,22 +167,24 @@ public enum Parts {
     static func outline(_ url: URL, path: String) throws -> Part {
         try part(url, path: path) { f in
             let mp3 = try MP3Audio.outline(f)
-            return (mp3.sampleRate, mp3.channels, [mp3.sound], mp3.duration)
+            return (mp3.sampleRate, mp3.channels, [mp3.sound], mp3.duration, mp3.statesDuration)
         }
     }
 
     private static func part(
         _ url: URL, path: String,
-        mp3: (ByteReader) throws -> (sampleRate: Int, channels: Int, sound: [Range<Int>], duration: Double)
+        mp3: (ByteReader) throws -> (sampleRate: Int, channels: Int, sound: [Range<Int>], duration: Double, known: Bool)
     ) throws -> Part {
         let f = try ByteReader(url)
         let format: Part.Format
         let duration: Double
+        var known = true
         let sound: [Range<Int>]
         if url.pathExtension.lowercased() == "mp3" {
             let read = try mp3(f)
             format = Part.Format(codec: "mp3", sampleRate: read.sampleRate, channels: read.channels)
             duration = read.duration
+            known = read.known
             sound = read.sound
         } else {
             let mp4 = try MP4Audio(url, in: f)
@@ -189,7 +196,8 @@ public enum Parts {
         var number = try TrackNumbers.numbers(in: f)
         let folder = (path as NSString).deletingLastPathComponent
         if number.disc == nil, !folder.isEmpty { number.disc = Grouping.discNumber((folder as NSString).lastPathComponent) }
-        return Part(url: url, path: path, format: format, duration: duration, number: number, sound: sound,
+        return Part(url: url, path: path, format: format, duration: duration, number: number,
+                    durationIsKnown: known, sound: sound,
                     soundBytes: sound.reduce(0) { $0 + $1.count })
     }
 
@@ -285,15 +293,17 @@ public enum Parts {
     ///
     /// A part that is not sound this can read is a finding, and the others are checked. A part
     /// that cannot be read now (its drive has gone, it is not there, it may not be opened) throws
-    /// a `POSIXError` instead: without it nothing true can be said of the book.
+    /// a `POSIXError` instead, its path under `NSFilePathErrorKey`: without it nothing true can be
+    /// said of the book. So does a file beside the parts that cannot be read, when a part seems
+    /// missing or out of order and the names do not say which files are the book's: it may be the part.
     ///
     /// MP3 parts are not read through. Two copies of one that differ only in what is among or after
     /// the frames and is not sound (junk, a tag in the middle) are therefore not found here, where
     /// `Mender.mendParts` and `soundHash` compare the frames alone; what is called a copy here is
     /// one there too. Which format most of a mixed book is in is weighed by the lengths their tags
-    /// state, or their size and first bit rate: for parts of a varying bit rate with no such tag,
-    /// in a book close to half one format and half another, `Mender.reencodeParts`, which counts
-    /// the frames, can come to the other format.
+    /// state. Parts that state none are read through for it, in a book of more than one format only.
+    /// A stated length that is wrong, but possible for the size of the file, is believed here and
+    /// not by `Mender.reencodeParts`, which counts the frames of every part.
     public static func findings(for book: Book) throws -> [Finding] {
         if try unfinishedMend(of: book) {
             return [Finding(fault: .notHandled, detail: "a mend of this book did not finish; run unmend", spans: [])]
@@ -308,16 +318,40 @@ public enum Parts {
                 unreadable.append(Finding(fault: .notHandled, detail: "\(path) cannot be read (\(error)).", spans: []))
             }
         }
+        // Only the main format of a mixed book needs the lengths.
+        if Set(parts.map(\.format)).count > 1 {
+            for i in parts.indices where !parts[i].durationIsKnown { parts[i].duration = seconds(try MP3Audio(parts[i].url)) }
+        }
         var out: [Finding] = []
         if let f = mixedFormats(parts) { out.append(f) }
         let dups = try duplicates(parts)
         let extras = Set(dups.map(\.extra.path))
-        if let f = missing(parts.filter { !extras.contains($0.path) }) { out.append(f) }
+        let gaps = missing(parts.filter { !extras.contains($0.path) })
+        let disorder = order(parts.filter { !extras.contains($0.path) })
+        if gaps != nil || disorder != nil { try checkNeighbours(of: book) }
+        if let gaps { out.append(gaps) }
         out += dups.map {
             Finding(fault: .partDuplicated, detail: "\($0.extra.path) has the same sound as \($0.kept.path).", spans: [])
         }
-        if let f = order(parts.filter { !extras.contains($0.path) }) { out.append(f) }
+        if let disorder { out.append(disorder) }
         return out + unreadable
+    }
+
+    /// Throws when a file beside the parts cannot be read now and may be one of them. A library
+    /// puts such a file with the parts its name fits. When the parts have no one pattern of names
+    /// (they were joined by album or track number) it fits none, and is a book of its own there.
+    private static func checkNeighbours(of book: Book) throws {
+        let names = Set(book.files.map { Grouping.skeleton($0.lastPathComponent) })
+        guard names.count > 1 || names.contains(nil) else { return }
+        let folder = folder(of: book)
+        let mine = Set(book.files.map(\.lastPathComponent))
+        // The files of a disc book are all those of its disc folders.
+        guard book.files.allSatisfy({ relativePath($0, in: folder) == $0.lastPathComponent }) else { return }
+        for other in try files(in: folder) where !mine.contains(other.lastPathComponent) {
+            do { _ = try ByteReader(other) } catch {
+                if !FileCheck.saysMissing(error) { throw error }
+            }
+        }
     }
 
     /// The book's format when its parts are not all one: the one most of its sound is in, a tie

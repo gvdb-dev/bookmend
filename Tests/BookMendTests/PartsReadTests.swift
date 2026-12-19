@@ -167,3 +167,55 @@ private func withInfo(_ data: Data, _ name: String, frames: UInt32?, at pos: Int
     // The mend still goes by the frames alone.
     #expect(try Mender.mendParts(in: dir, order: .names, dryRun: true).trashed.count == 1)
 }
+
+// MARK: The main format
+
+/// About 20 s of sound: a quiet frame of 32 kbit/s, then 320 kbit/s.
+private func quietStart() -> Data {
+    func frame(_ header: UInt8, _ rate: Int) -> Data { Data([0xFF, 0xFB, header, 0xC4]) + Data(count: 144 * rate / 44_100 - 4) }
+    var out = frame(0x10, 32_000)
+    let loud = frame(0xE0, 320_000)
+    for _ in 1..<766 { out.append(loud) }
+    return out
+}
+
+@Test func aQuietFirstFrameDoesNotMakeAPartLong() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("01.m4a"), seconds: 80)
+    let second = dir.appendingPathComponent("02.mp3")
+    try quietStart().write(to: second)
+    #expect(abs(Double(try MP3Audio(second).frames.count) * 1152 / 44100 - 20) < 0.1)
+    let mixed = try #require(try Parts.findings(in: dir).first { $0.fault == .mixedFormats })
+    #expect(mixed.detail?.hasPrefix("Most of the book is mp4a") == true, "\(mixed.detail ?? "")")
+}
+
+@Test func onlyPartsThatStateNoLengthAreCountedInAMixedBook() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try Fixtures.makeAAC(at: dir.appendingPathComponent("01.m4a"), seconds: 2)
+    let second = dir.appendingPathComponent("02.mp3")
+    for stated in [true, false] {
+        let data = stated ? withInfo(sound(frames: 5000), "Xing", frames: 4999) : sound(frames: 5000)
+        try data.write(to: second)
+        let read = try bytesRead { _ = try Parts.findings(in: dir) }
+        #expect(stated ? read < data.count / 4 : read >= data.count * 9 / 10, "\(stated): \(read) of \(data.count)")
+    }
+}
+
+@Test func aTagAtTheEndDoesNotMakeACopyAnotherPart() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let whole = sound(frames: 1000, marks: [500: 1])
+    // An ID3v2.4 tag after the sound: its header, its body and its footer.
+    func tagged(_ magic: String) -> Data { Data(magic.utf8) + [4, 0, 0x10, 0, 0, 2, 0] }
+    let tag = tagged("ID3") + Data(count: 256) + tagged("3DI")
+    try whole.write(to: dir.appendingPathComponent("01.mp3"))
+    for end in [tag, tag + Data("TAG".utf8) + Data(count: 125)] {
+        let data = whole + end
+        try data.write(to: dir.appendingPathComponent("02.mp3"))
+        #expect(try MP3Audio.outline(ByteReader(data: data)).sound == 0..<whole.count)
+        #expect(try MP3Audio(ByteReader(data: data)).junk.isEmpty)
+        #expect(try Parts.findings(in: dir).filter { $0.fault == .partDuplicated }.count == 1)
+    }
+}

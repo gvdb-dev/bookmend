@@ -140,8 +140,23 @@ public struct MP3Audio {
         return nil
     }
 
+    /// Start of an ID3v2 tag whose footer ends at `end` (nil if there is none).
+    private static func id3v2Start(_ f: ByteReader, endingAt end: Int) throws -> Int? {
+        guard end >= 20, let magic = try f.u32(orNilAt: end - 10), magic >> 8 == 0x33_4449 else { return nil }  // "3DI"
+        var size = 0
+        for i in 6..<10 {
+            guard let b = try f.u8(orNilAt: end - 10 + i), b < 0x80 else { return nil }
+            size = size << 7 | Int(b)
+        }
+        // The size counts neither the header nor the footer.
+        let start = end - 20 - size
+        guard start >= 0, try id3v2Length(f, at: start) == end - start else { return nil }
+        return start
+    }
+
     /// The bytes between the tags at the two ends of the file. Tags at the end are not audio and
-    /// not damage: ID3v1, the 227-byte TAG+ block before it, and an APEv2 tag (before or after those).
+    /// not damage: ID3v1, the 227-byte TAG+ block before it, and an APEv2 tag or an ID3v2 tag with
+    /// a footer (before or after those).
     private static func betweenTags(_ f: ByteReader) throws -> Range<Int> {
         let start = try id3v2Length(f, at: 0)
         var end = f.count
@@ -152,6 +167,8 @@ public struct MP3Audio {
                 end -= 227
             } else if let a = try apeStart(f, endingAt: end), a >= start {
                 end = a
+            } else if let t = try id3v2Start(f, endingAt: end), t >= start {
+                end = t
             } else {
                 break
             }
@@ -250,8 +267,11 @@ public struct MP3Audio {
         /// which a scan leaves out, are in it.
         let sound: Range<Int>
         /// Seconds: from the frame count a Xing, Info or VBRI tag states, else from the size of the
-        /// sound and the first frame's bit rate. An estimate.
+        /// sound and the first frame's bit rate.
         let duration: Double
+        /// False when `duration` is from the bit rate. With a varying rate it can then be wrong by
+        /// many times: a book can open with a quiet frame of a tenth of the rate of the rest.
+        let statesDuration: Bool
     }
 
     /// Finds the same first frame as a scan, and throws the same error when there is none.
@@ -268,12 +288,14 @@ public struct MP3Audio {
         let sound = first.pos..<range.upperBound
         let bits = Double(sound.count) * 8
         var duration = bits / Double(h.bitrate)
+        var states = false
         // A count that gives a bit rate no Layer III file has is wrong.
         if let frames = info?.frames, frames > 0 {
             let stated = Double(frames) * Double(h.samples) / Double(h.sampleRate)
-            if (8_000...330_000).contains(bits / stated) { duration = stated }
+            if (8_000...330_000).contains(bits / stated) { (duration, states) = (stated, true) }
         }
-        return Outline(sampleRate: h.sampleRate, channels: h.mono ? 1 : 2, sound: sound, duration: duration)
+        return Outline(sampleRate: h.sampleRate, channels: h.mono ? 1 : 2, sound: sound, duration: duration,
+                       statesDuration: states)
     }
 
     private init(frames: [MP3Frame], junk: [Range<Int>], sampleRate: Int, channels: Int) {
