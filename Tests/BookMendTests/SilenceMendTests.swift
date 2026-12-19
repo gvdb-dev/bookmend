@@ -228,7 +228,7 @@ private func lyrics3(_ text: String) -> Data {
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp4 = try MP4Audio(url)
     let t = mp4.packets
-    let file = try MappedFile(url)
+    let file = try ByteReader(url)
     // A "replacement" that is the damage itself: bytes match the plan, the decode must still fail.
     let edits = try (100..<103).map { i -> SilenceMend.Edit in
         let bytes = try file.bytes(t.offsets[i]..<(t.offsets[i] + t.sizes[i]))

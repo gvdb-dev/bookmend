@@ -20,7 +20,7 @@ public enum TrackNumbers {
 
     /// Empty fields for a file with no tags, or tags that cannot be read. Never throws.
     public static func read(_ url: URL) -> TrackNumber {
-        guard let f = try? MappedFile(url) else { return TrackNumber() }
+        guard let f = try? ByteReader(url) else { return TrackNumber() }
         if (try? f.u32(at: 0)).map({ $0 >> 8 == 0x49_4433 }) == true {
             return (try? id3(f)) ?? TrackNumber()
         }
@@ -32,7 +32,7 @@ public enum TrackNumbers {
     // MARK: MP4
 
     /// The `ilst` box of an MP4 file, nil when the file has none.
-    static func ilst(_ f: MappedFile) throws -> Box? {
+    static func ilst(_ f: ByteReader) throws -> Box? {
         guard f.count >= 8, try f.u32(at: 4) == 0x6674_7970 else { return nil }
         guard let udta = try Boxes.find(["moov", "udta"], in: f),
               let meta = try Boxes.child("meta", of: udta, in: f), meta.body.count >= 4 else { return nil }
@@ -40,7 +40,7 @@ public enum TrackNumbers {
         return try Boxes.children(of: inside, in: f).first(where: { $0.type == "ilst" })
     }
 
-    private static func mp4(_ f: MappedFile) throws -> TrackNumber {
+    private static func mp4(_ f: ByteReader) throws -> TrackNumber {
         guard let ilst = try ilst(f) else { return TrackNumber() }
         var out = TrackNumber()
         for item in try Boxes.children(of: ilst.body, in: f) where item.type == "trkn" || item.type == "disk" {
@@ -63,7 +63,7 @@ public enum TrackNumbers {
 
     // MARK: ID3v2
 
-    private static func id3(_ f: MappedFile) throws -> TrackNumber {
+    private static func id3(_ f: ByteReader) throws -> TrackNumber {
         var out = TrackNumber()
         for (id, body) in try id3Frames(f) where id == "TRCK" || id == "TPOS" {
             let (number, total) = parse(decodeText(body))
@@ -79,7 +79,7 @@ public enum TrackNumbers {
 
     /// The frames of an ID3v2.3 or 2.4 tag at the start of a file, as id and body, in order.
     /// Empty for any other version.
-    static func id3Frames(_ f: MappedFile) throws -> [(id: String, body: Data)] {
+    static func id3Frames(_ f: ByteReader) throws -> [(id: String, body: Data)] {
         guard f.count >= 10 else { return [] }
         let version = Int(try f.u8(at: 3))
         guard version == 3 || version == 4 else { return [] }

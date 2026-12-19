@@ -71,8 +71,8 @@ public enum Parts {
     }
 
     /// The sound of a file as the byte ranges `soundHash` covers.
-    private static func soundRanges(_ url: URL) throws -> (file: MappedFile, ranges: [Range<Int>]) {
-        let f = try MappedFile(url)
+    private static func soundRanges(_ url: URL) throws -> (file: ByteReader, ranges: [Range<Int>]) {
+        let f = try ByteReader(url)
         if url.pathExtension.lowercased() == "mp3" {
             var ranges: [Range<Int>] = []
             for frame in try MP3Audio(url).frames {
@@ -162,7 +162,7 @@ public enum Parts {
     }
 
     /// SHA-256 of the sound alone: the `mdat` bodies of an MP4 file, or the frames of an MP3
-    /// file. Tags, junk and the index are left out. Read in pieces from the mapped file.
+    /// file. Tags, junk and the index are left out. Read in pieces.
     public static func soundHash(_ url: URL) throws -> String {
         let (f, ranges) = try soundRanges(url)
         var hasher = SHA256()

@@ -28,7 +28,7 @@ public struct MP3Audio {
     public let channels: Int
 
     public init(_ url: URL) throws {
-        let f = try MappedFile(url)
+        let f = try ByteReader(url)
         self = try Self.scan(f)
     }
 
@@ -55,8 +55,12 @@ public struct MP3Audio {
     private static let bitratesV2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
     private static let ratesV1 = [44100, 48000, 32000]
 
-    private static func parse(_ f: MappedFile, at pos: Int) -> Parsed {
+    private static func parse(_ f: ByteReader, at pos: Int) -> Parsed {
         guard pos >= 0, pos <= f.count - 4, let raw = try? f.u32(at: pos) else { return .none }
+        return parse(raw)
+    }
+
+    private static func parse(_ raw: UInt32) -> Parsed {
         guard raw & 0xFFE0_0000 == 0xFFE0_0000 else { return .none }
         let version = Int(raw >> 19) & 3
         let layer = Int(raw >> 17) & 3
@@ -74,13 +78,13 @@ public struct MP3Audio {
             samples: mpeg1 ? 1152 : 576, mono: (raw >> 6) & 3 == 3, hasCRC: (raw >> 16) & 1 == 0))
     }
 
-    private static func layer3(_ f: MappedFile, at pos: Int) -> Header? {
+    private static func layer3(_ f: ByteReader, at pos: Int) -> Header? {
         if case .layer3(let h) = parse(f, at: pos) { return h }
         return nil
     }
 
     /// Length of an ID3v2 tag at `pos` (0 if there is none).
-    private static func id3v2Length(_ f: MappedFile, at pos: Int) -> Int {
+    private static func id3v2Length(_ f: ByteReader, at pos: Int) -> Int {
         guard pos <= f.count - 10, let magic = try? f.u32(at: pos), magic >> 8 == 0x4944_33,
               let flags = try? f.u8(at: pos + 5) else { return 0 }
         var size = 0
@@ -91,19 +95,19 @@ public struct MP3Audio {
         return min(10 + size + (flags & 0x10 != 0 ? 10 : 0), f.count - pos)
     }
 
-    private static func le32(_ f: MappedFile, at: Int) -> Int? {
+    private static func le32(_ f: ByteReader, at: Int) -> Int? {
         guard let v = try? f.u32(at: at) else { return nil }
         return Int(v.byteSwapped)
     }
 
     /// Length of an APEv2 tag whose header starts at `pos` (0 if there is none).
-    private static func apeHeaderLength(_ f: MappedFile, at pos: Int) -> Int {
+    private static func apeHeaderLength(_ f: ByteReader, at pos: Int) -> Int {
         guard (try? f.u64(at: pos)) == 0x4150_4554_4147_4558, let size = le32(f, at: pos + 12) else { return 0 }
         return min(32 + size, f.count - pos)
     }
 
     /// Start of an APEv2 tag whose footer ends at `end` (nil if there is none).
-    private static func apeStart(_ f: MappedFile, endingAt end: Int) -> Int? {
+    private static func apeStart(_ f: ByteReader, endingAt end: Int) -> Int? {
         guard end >= 32, (try? f.u64(at: end - 32)) == 0x4150_4554_4147_4558,
               let tagSize = le32(f, at: end - 32 + 12), let flags = le32(f, at: end - 32 + 20),
               tagSize >= 32, tagSize <= end else { return nil }
@@ -111,7 +115,13 @@ public struct MP3Audio {
         return start >= 0 ? start : nil
     }
 
-    private static func isXing(_ f: MappedFile, _ h: Header, at pos: Int) -> Bool {
+    /// The first bits of the side info: 9 in MPEG-1, 8 in the others.
+    private static func mainDataBegin(_ f: ByteReader, _ h: Header, at pos: Int) -> Int {
+        let side = pos + 4 + (h.hasCRC ? 2 : 0)
+        return h.version == 3 ? Int(((try? f.u16(at: side)) ?? 0) >> 7) : Int((try? f.u8(at: side)) ?? 0)
+    }
+
+    private static func isXing(_ f: ByteReader, _ h: Header, at pos: Int) -> Bool {
         let after = pos + 4 + h.sideInfoSize
         for at in [after, after + 2] {
             if let tag = try? f.u32(at: at), tag == 0x5869_6E67 || tag == 0x496E_666F { return true }
@@ -120,7 +130,7 @@ public struct MP3Audio {
         return false
     }
 
-    private static func scan(_ f: MappedFile) throws -> MP3Audio {
+    private static func scan(_ f: ByteReader) throws -> MP3Audio {
         let start = id3v2Length(f, at: 0)
         // Tags at the end are not audio and not damage: ID3v1, the 227-byte TAG+ block
         // before it, and an APEv2 tag (before or after those).
@@ -140,7 +150,7 @@ public struct MP3Audio {
             }
         }
         var pos = start
-        var found: [(pos: Int, header: Header)] = []
+        var found: [(pos: Int, header: Header, mainDataBegin: Int)] = []
         var junk: [Range<Int>] = []
         var junkStart: Int?
         var sawOtherLayer = false
@@ -148,13 +158,14 @@ public struct MP3Audio {
 
         while pos < end {
             // A tag in the middle of the stream: skip it, and it ends any junk before it.
-            let tag = max(id3v2Length(f, at: pos), apeHeaderLength(f, at: pos))
+            let raw = (try? f.u32(at: pos)) ?? 0 // too near the end for a frame or a tag
+            let tag = raw >> 8 == 0x49_4433 ? id3v2Length(f, at: pos) : raw == 0x4150_4554 ? apeHeaderLength(f, at: pos) : 0
             if tag > 0 {
                 if let s = junkStart { junk.append(s..<pos); junkStart = nil }
                 pos = min(pos + tag, end)
                 continue
             }
-            switch parse(f, at: pos) {
+            switch parse(raw) {
             case .layer3(let h) where pos + h.length <= end:
                 let next = pos + h.length
                 // Accepted when it ends the audio, continues an established stream, or is
@@ -164,10 +175,12 @@ public struct MP3Audio {
                     $0.end == pos && $0.header.sampleRate == h.sampleRate && $0.header.version == h.version
                         && $0.header.hasCRC == h.hasCRC && $0.header.mono == h.mono
                 } ?? false
-                let followed = layer3(f, at: next).map { $0.sampleRate == h.sampleRate && $0.version == h.version } ?? false
-                if next == end || continues || followed {
+                func followed() -> Bool {
+                    layer3(f, at: next).map { $0.sampleRate == h.sampleRate && $0.version == h.version } ?? false
+                }
+                if next == end || continues || followed() {
                     if let s = junkStart { junk.append(s..<pos); junkStart = nil }
-                    found.append((pos, h))
+                    found.append((pos, h, mainDataBegin(f, h, at: pos)))
                     previous = (next, h)
                     pos = next
                     continue
@@ -188,16 +201,9 @@ public struct MP3Audio {
         guard let first = audio.first else { throw MP3Error.noFrames }
         let h = first.header
         let frames = audio.enumerated().map { i, item in
-            let side = item.pos + 4 + (item.header.hasCRC ? 2 : 0)
-            let begin: Int
-            if item.header.version == 3 {
-                begin = Int(((try? f.u16(at: side)) ?? 0) >> 7)
-            } else {
-                begin = Int((try? f.u8(at: side)) ?? 0)
-            }
-            return MP3Frame(
+            MP3Frame(
                 offset: item.pos, size: item.header.length, header: item.header.raw,
-                mainDataBegin: begin, sideInfoSize: item.header.sideInfoSize,
+                mainDataBegin: item.mainDataBegin, sideInfoSize: item.header.sideInfoSize,
                 hasCRC: item.header.hasCRC, time: Double(i * h.samples) / Double(h.sampleRate))
         }
         return MP3Audio(frames: frames, junk: junk, sampleRate: h.sampleRate, channels: h.mono ? 1 : 2)

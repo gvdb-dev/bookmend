@@ -18,7 +18,7 @@ private func faults(_ url: URL) throws -> [Fault] {
 }
 
 private func topTypes(_ url: URL) throws -> [String] {
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     return try Boxes.children(of: 0..<f.count, in: f).map(\.type)
 }
 
@@ -26,7 +26,7 @@ private func topTypes(_ url: URL) throws -> [String] {
 private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
     let a = try MP4Audio(before), b = try MP4Audio(after)
     guard a.packets.sizes == b.packets.sizes, a.packets.times == b.packets.times else { return false }
-    let fa = try MappedFile(before), fb = try MappedFile(after)
+    let fa = try ByteReader(before), fb = try ByteReader(after)
     for i in 0..<a.packets.sizes.count {
         let x = a.packets.offsets[i]..<(a.packets.offsets[i] + a.packets.sizes[i])
         let y = b.packets.offsets[i]..<(b.packets.offsets[i] + b.packets.sizes[i])
@@ -226,7 +226,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
 
 private func biggerMoov(_ url: URL, by extra: Int) throws -> Data {
     let mp4 = try MP4Audio(url)
-    var moov = try MappedFile(url).bytes(mp4.moov.start..<(mp4.moov.start + mp4.moov.size))
+    var moov = try ByteReader(url).bytes(mp4.moov.start..<(mp4.moov.start + mp4.moov.size))
     var udta = Data()
     udta.append(contentsOf: withUnsafeBytes(of: UInt32(extra).bigEndian, Array.init))
     udta.append(contentsOf: Array("free".utf8))
@@ -251,7 +251,7 @@ private func biggerMoov(_ url: URL, by extra: Int) throws -> Data {
 /// Writes `moov` where the index is, and checks the sound and that the returned layout undoes it.
 private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
     let before = try SafeUpdate.sha256(of: url)
-    let size = try MappedFile(url).count
+    let size = try ByteReader(url).count
     let layout = try MovieWriter.write(moov: moov, into: url, placement: .whereItIs)
     #expect(try soundIsUntouched(original, url))
     #expect(try MP4Audio(url).moov.size == moov.count)
@@ -260,7 +260,7 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
                             sha256After: try SafeUpdate.sha256(of: url), originalLayout: layout)
     try Undo.revert(url, with: record)
     #expect(try SafeUpdate.sha256(of: url) == before)
-    #expect(try MappedFile(url).count == size)
+    #expect(try ByteReader(url).count == size)
     try MovieWriter.write(moov: moov, into: url, placement: .whereItIs)
 }
 
@@ -270,9 +270,9 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try FileManager.default.copyItem(at: url, to: original)
     #expect(try topTypes(url) == ["ftyp", "moov", "free", "mdat"])
-    let size = try MappedFile(url).count
+    let size = try ByteReader(url).count
     try writeAndUndo(url, original: original, moov: try biggerMoov(url, by: 64))
-    #expect(try MappedFile(url).count == size)
+    #expect(try ByteReader(url).count == size)
     #expect(try topTypes(url) == ["ftyp", "moov", "free", "mdat"])
 }
 
@@ -281,9 +281,9 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
     let original = tempURL("original.m4a")
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try FileManager.default.copyItem(at: url, to: original)
-    let size = try MappedFile(url).count
+    let size = try ByteReader(url).count
     try writeAndUndo(url, original: original, moov: try biggerMoov(url, by: 500_000))
-    #expect(try MappedFile(url).count == size + 500_000)
+    #expect(try ByteReader(url).count == size + 500_000)
 }
 
 @Test func aSmallerIndexGivesBytesToTheFreeBox() throws {
@@ -292,7 +292,7 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: original); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try FileManager.default.copyItem(at: url, to: original)
     let o = try MP4Audio(original).moov
-    let smaller = try MappedFile(original).bytes(o.start..<(o.start + o.size))
+    let smaller = try ByteReader(original).bytes(o.start..<(o.start + o.size))
     try MovieWriter.write(moov: try biggerMoov(url, by: 200), into: url, placement: .whereItIs)
     try writeAndUndo(url, original: original, moov: smaller)
 }
@@ -300,7 +300,7 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
 @Test func anOffsetPastFourGigabytesIsRefused() throws {
     let url = try aac()
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
-    var moov = try MappedFile(url).bytes({ let m = try! MP4Audio(url).moov; return m.start..<(m.start + m.size) }())
+    var moov = try ByteReader(url).bytes({ let m = try! MP4Audio(url).moov; return m.start..<(m.start + m.size) }())
     #expect(throws: MP4Error.malformed("stco overflow")) {
         try MovieWriter.shiftChunkOffsets(in: &moov) { $0 + 0xFFFF_FFFF }
     }
@@ -309,7 +309,7 @@ private func writeAndUndo(_ url: URL, original: URL, moov: Data) throws {
 // MARK: One update, and every track
 
 private func chunkBytes(_ url: URL) throws -> [[Data]] {
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     let moov = try MP4Audio(url).moov
     return try MovieWriter.chunks(in: f, moov: moov).filter { !$0.isAudio }.map { track in
         try track.chunks.map { try f.bytes($0.start..<($0.start + min(16, $0.length))) }
@@ -374,7 +374,7 @@ private func chunkBytes(_ url: URL) throws -> [[Data]] {
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.moveIndexToEnd(url)
     // A huge movie timescale: 30 s no longer fits the 32 bit duration.
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     let mvhd = try #require(try Boxes.find(["moov", "mvhd"], in: f))
     let h = try FileHandle(forUpdating: url)
     try h.seek(toOffset: UInt64(mvhd.body.lowerBound + 12))

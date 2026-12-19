@@ -42,7 +42,7 @@ public struct MP4Audio {
     }
 
     public init(_ url: URL) throws {
-        let f = try MappedFile(url)
+        let f = try ByteReader(url)
         guard f.count >= 8 else { throw MP4Error.notMP4 }
         guard try f.u32(at: 4) == 0x66747970 else { throw MP4Error.notMP4 } // "ftyp"
         let top = try Boxes.children(of: 0..<f.count, in: f)
@@ -111,7 +111,7 @@ public struct MP4Audio {
         if fixed == 0 {
             guard n <= (stsz.body.count - 12) / 4 else { throw MP4Error.malformed(sp + "stsz") }
             sizes.reserveCapacity(n)
-            for i in 0..<n { sizes.append(Int(try f.u32(at: stsz.body.lowerBound + 12 + i * 4))) }
+            try f.forEachU32(at: stsz.body.lowerBound + 12, count: n) { sizes.append(Int($0)) }
         } else {
             guard n <= f.count / fixed else { throw MP4Error.malformed(sp + "stsz") }
             sizes = Array(repeating: fixed, count: n)
@@ -136,7 +136,7 @@ public struct MP4Audio {
             let c = Int(try f.u32(at: stco.body.lowerBound + 4))
             guard c <= (stco.body.count - 8) / 4 else { throw MP4Error.malformed(sp + "stco") }
             chunkOffsets.reserveCapacity(c)
-            for i in 0..<c { chunkOffsets.append(Int(try f.u32(at: stco.body.lowerBound + 8 + i * 4))) }
+            try f.forEachU32(at: stco.body.lowerBound + 8, count: c) { chunkOffsets.append(Int($0)) }
         } else if let co64 = try Boxes.child("co64", of: stbl, in: f) {
             guard co64.body.count >= 8 else { throw MP4Error.malformed(sp + "co64") }
             let c = Int(try f.u32(at: co64.body.lowerBound + 4))
@@ -195,7 +195,7 @@ public struct MP4Audio {
     }
 
     /// The first track whose handler is "soun".
-    static func audioTrack(of moov: Box, in f: MappedFile) throws -> (trak: Box, mdia: Box)? {
+    static func audioTrack(of moov: Box, in f: ByteReader) throws -> (trak: Box, mdia: Box)? {
         for trak in try Boxes.children(of: moov.body, in: f) where trak.type == "trak" {
             guard let mdia = try Boxes.child("mdia", of: trak, in: f),
                   let hdlr = try Boxes.child("hdlr", of: mdia, in: f),
@@ -207,7 +207,7 @@ public struct MP4Audio {
         return nil
     }
 
-    private static func timescaleAndDuration(_ b: Box, in f: MappedFile, path: String) throws -> (Int, UInt64) {
+    private static func timescaleAndDuration(_ b: Box, in f: ByteReader, path: String) throws -> (Int, UInt64) {
         let p = b.body.lowerBound
         guard b.body.count >= 4 else { throw MP4Error.malformed(path) }
         let version = try f.u8(at: p)
@@ -226,7 +226,7 @@ public struct MP4Audio {
     }
 
     /// Reads the AAC configuration from an audio sample entry's esds, if there is one.
-    private static func readConfig(entry: Box, in f: MappedFile) throws -> AACConfig? {
+    private static func readConfig(entry: Box, in f: ByteReader) throws -> AACConfig? {
         guard entry.body.count >= 28 else { return nil }
         let version = try f.u16(at: entry.body.lowerBound + 8)
         let skip = version == 1 ? 44 : version == 2 ? 64 : 28

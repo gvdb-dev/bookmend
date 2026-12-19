@@ -16,13 +16,13 @@ enum MovieWriter {
     /// Where a box keeps its duration, and how wide it is.
     private struct Field { let at: Int; let wide: Bool }
 
-    private static func version(_ b: Box, in f: MappedFile) throws -> UInt8 {
+    private static func version(_ b: Box, in f: ByteReader) throws -> UInt8 {
         guard b.body.count >= 4 else { throw MP4Error.malformed("duration box") }
         return try f.u8(at: b.body.lowerBound)
     }
 
     /// `mvhd` and `mdhd`: version 0 has timescale then duration as 32 bits, version 1 as 32 then 64.
-    private static func timescaleAndDuration(_ b: Box, in f: MappedFile) throws -> (scale: Int, Field) {
+    private static func timescaleAndDuration(_ b: Box, in f: ByteReader) throws -> (scale: Int, Field) {
         let wide = try version(b, in: f) == 1
         let scaleAt = b.body.lowerBound + (wide ? 20 : 12)
         guard b.body.count >= (wide ? 32 : 20) else { throw MP4Error.malformed("duration box") }
@@ -30,7 +30,7 @@ enum MovieWriter {
     }
 
     /// `tkhd`: the duration follows the track id and a reserved word.
-    private static func trackDuration(_ b: Box, in f: MappedFile) throws -> Field {
+    private static func trackDuration(_ b: Box, in f: ByteReader) throws -> Field {
         let wide = try version(b, in: f) == 1
         guard b.body.count >= (wide ? 36 : 24) else { throw MP4Error.malformed("tkhd") }
         return Field(at: b.body.lowerBound + (wide ? 28 : 20), wide: wide)
@@ -43,7 +43,7 @@ enum MovieWriter {
         let media: (scale: Int, field: Field)
     }
 
-    private static func durations(of audio: MP4Audio, in f: MappedFile) throws -> Durations {
+    private static func durations(of audio: MP4Audio, in f: ByteReader) throws -> Durations {
         let moov = audio.moov
         guard let mvhd = try Boxes.child("mvhd", of: moov, in: f) else { throw MP4Error.malformed("moov/mvhd") }
         guard let (trak, mdia) = try MP4Audio.audioTrack(of: moov, in: f),
@@ -54,13 +54,13 @@ enum MovieWriter {
         return Durations(moov: moov, movie: (movie.scale, movie.1), track: track, media: (media.scale, media.1))
     }
 
-    private static func read(_ field: Field, in f: MappedFile) throws -> UInt64 {
+    private static func read(_ field: Field, in f: ByteReader) throws -> UInt64 {
         field.wide ? try f.u64(at: field.at) : UInt64(try f.u32(at: field.at))
     }
 
     /// The seconds stated by `mvhd`, the audio `tkhd` and the audio `mdhd`.
     static func statedDurations(of audio: MP4Audio) throws -> [Double] {
-        let f = try MappedFile(audio.source)
+        let f = try ByteReader(audio.source)
         let d = try durations(of: audio, in: f)
         var out = [Double(try read(d.movie.field, in: f)) / Double(d.movie.scale)]
         if let track = d.track { out.append(Double(try read(track, in: f)) / Double(d.movie.scale)) }
@@ -71,7 +71,7 @@ enum MovieWriter {
     /// The whole `moov` box of `audio`'s file, with the three stated durations set to `seconds`
     /// each in its own timescale. Chunk offsets are as they are in the file.
     static func movieBox(_ audio: MP4Audio, settingDurationsTo seconds: Double) throws -> Data {
-        let f = try MappedFile(audio.source)
+        let f = try ByteReader(audio.source)
         let d = try durations(of: audio, in: f)
         var data = try f.bytes(d.moov.start..<(d.moov.start + d.moov.size))
         func set(_ field: Field, scale: Int) throws {
@@ -95,7 +95,7 @@ enum MovieWriter {
     /// Replaces every entry of every `stco` and `co64` in the `moov` bytes by `map(entry)`.
     /// An `stco` entry that would pass 2^32 is refused.
     static func shiftChunkOffsets(in moov: inout Data, by map: (Int) throws -> Int) throws {
-        let f = MappedFile(data: moov)
+        let f = ByteReader(data: moov)
         var tables: [(start: Int, count: Int, wide: Bool)] = []
         for top in try Boxes.children(of: 0..<f.count, in: f) where top.type == "moov" {
             for trak in try Boxes.children(of: top.body, in: f) where trak.type == "trak" {
@@ -128,7 +128,7 @@ enum MovieWriter {
 
     /// Where every chunk of every track starts and how long it is (from `stsc` and `stsz`), in
     /// track order, and whether the track is the audio.
-    static func chunks(in f: MappedFile, moov: Box) throws -> [(isAudio: Bool, chunks: [(start: Int, length: Int)])] {
+    static func chunks(in f: ByteReader, moov: Box) throws -> [(isAudio: Bool, chunks: [(start: Int, length: Int)])] {
         let audioStart = try MP4Audio.audioTrack(of: moov, in: f)?.trak.start
         var tracks: [(isAudio: Bool, chunks: [(start: Int, length: Int)])] = []
         for trak in try Boxes.children(of: moov.body, in: f) where trak.type == "trak" {
@@ -157,7 +157,7 @@ enum MovieWriter {
         return tracks
     }
 
-    private static func chunkLengths(count: Int, stsc: Box?, stsz: Box?, in f: MappedFile) throws -> [Int] {
+    private static func chunkLengths(count: Int, stsc: Box?, stsz: Box?, in f: ByteReader) throws -> [Int] {
         guard let stsc, let stsz, stsc.body.count >= 8, stsz.body.count >= 12 else {
             return Array(repeating: 0, count: count)
         }
@@ -220,11 +220,11 @@ enum MovieWriter {
     @discardableResult
     static func write(moov newMoov: Data, into copy: URL, placement: Placement, fileType: Data? = nil) throws -> [UndoBox] {
         guard newMoov.count >= 8,
-              Int(MappedFile(data: newMoov).u32OrZero(at: 0)) == newMoov.count,
+              Int(ByteReader(data: newMoov).u32OrZero(at: 0)) == newMoov.count,
               Array(newMoov[(newMoov.startIndex + 4)..<(newMoov.startIndex + 8)]) == Array("moov".utf8)
         else { throw MP4Error.malformed("new moov") }
 
-        let f = try MappedFile(copy)
+        let f = try ByteReader(copy)
         let top = try Boxes.children(of: 0..<f.count, in: f)
         guard let last = top.last, last.start + last.size == f.count else { throw MP4Error.malformed("bytes after the last box") }
         guard let mi = top.firstIndex(where: { $0.type == "moov" }) else { throw MP4Error.malformed("moov") }
@@ -236,7 +236,7 @@ enum MovieWriter {
         let toFront = placement == .front && (top.first { $0.type == "mdat" }.map { old.start > $0.start } ?? false)
         var newType: Data?
         if let fileType {
-            guard fileType.count >= 8, Int(MappedFile(data: fileType).u32OrZero(at: 0)) == fileType.count,
+            guard fileType.count >= 8, Int(ByteReader(data: fileType).u32OrZero(at: 0)) == fileType.count,
                   Array(fileType[(fileType.startIndex + 4)..<(fileType.startIndex + 8)]) == Array("ftyp".utf8),
                   top.first?.type == "ftyp" else { throw MP4Error.malformed("new ftyp") }
             if try f.bytes(top[0].start..<(top[0].start + top[0].size)) != fileType {
@@ -320,7 +320,7 @@ enum MovieWriter {
     }
 
     /// Writes the pieces to a new file beside `copy`, then puts it in the place of `copy`.
-    private static func rewrite(_ copy: URL, from f: MappedFile, pieces: [Piece]) throws {
+    private static func rewrite(_ copy: URL, from f: ByteReader, pieces: [Piece]) throws {
         let rebuilt = copy.appendingPathExtension("rebuild")
         do {
             guard FileManager.default.createFile(atPath: rebuilt.path, contents: nil) else {
@@ -352,6 +352,6 @@ enum MovieWriter {
     }
 }
 
-private extension MappedFile {
+private extension ByteReader {
     func u32OrZero(at: Int) -> UInt32 { (try? u32(at: at)) ?? 0 }
 }

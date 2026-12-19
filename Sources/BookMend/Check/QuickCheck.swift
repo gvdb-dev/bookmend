@@ -20,7 +20,7 @@ public enum QuickCheck {
     }
 
     private static func mp4Findings(_ url: URL) throws -> [Finding] {
-        let f = try MappedFile(url)
+        let f = try ByteReader(url)
         guard f.count >= 8, try f.u32(at: 4) == 0x66747970 else { throw MP4Error.notMP4 }
         let top = try Boxes.children(of: 0..<f.count, in: f)
         if top.contains(where: { $0.type == "moof" }) {

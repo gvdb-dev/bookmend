@@ -54,7 +54,7 @@ private func tempURL(_ name: String) -> URL {
     defer { try? FileManager.default.removeItem(at: a); try? FileManager.default.removeItem(at: b) }
     try Fixtures.makeAAC(at: a, seconds: 5)
     try MP4Surgery.convertStcoToCo64(from: a, to: b)
-    let f = try MappedFile(b)
+    let f = try ByteReader(b)
     #expect(try Boxes.find(["moov", "trak", "mdia", "minf", "stbl", "co64"], in: f) != nil)
     #expect(try Boxes.find(["moov", "trak", "mdia", "minf", "stbl", "stco"], in: f) == nil)
     let x = try MP4Audio(a), y = try MP4Audio(b)
@@ -82,19 +82,19 @@ private func tempURL(_ name: String) -> URL {
     let a = tempURL("a.m4a"), b = tempURL("b.m4a")
     defer { try? FileManager.default.removeItem(at: a); try? FileManager.default.removeItem(at: b) }
     try Fixtures.makeAAC(at: a, seconds: 2)
-    let f = try MappedFile(a)
+    let f = try ByteReader(a)
     let mdat = try #require(try Boxes.children(of: 0..<f.count, in: f).first { $0.type == "mdat" })
     try Data(contentsOf: a).prefix(mdat.start + 100).write(to: b)
     #expect(throws: MP4Error.malformed("mdat")) { try MP4Audio(b) }
 }
 
 /// Copies a fixture, then patches bytes found by walking to the box.
-private func patched(_ path: [String], _ edit: (inout Data, Box, MappedFile) throws -> Void) throws -> URL {
+private func patched(_ path: [String], _ edit: (inout Data, Box, ByteReader) throws -> Void) throws -> URL {
     let a = tempURL("src.m4a"), b = tempURL("hostile.m4a")
     defer { try? FileManager.default.removeItem(at: a) }
     try Fixtures.makeAAC(at: a, seconds: 2)
     var d = try Data(contentsOf: a)
-    let f = try MappedFile(a)
+    let f = try ByteReader(a)
     let box = try #require(try Boxes.find(path, in: f))
     try edit(&d, box, f)
     try d.write(to: b)
@@ -106,7 +106,7 @@ private func patched(_ path: [String], _ edit: (inout Data, Box, MappedFile) thr
     defer { try? FileManager.default.removeItem(at: a); try? FileManager.default.removeItem(at: c) }
     try Fixtures.makeAAC(at: a, seconds: 2)
     try MP4Surgery.convertStcoToCo64(from: a, to: c)
-    let f = try MappedFile(c)
+    let f = try ByteReader(c)
     let co64 = try #require(try Boxes.find(["moov", "trak", "mdia", "minf", "stbl", "co64"], in: f))
     var d = try Data(contentsOf: c)
     let at = co64.body.lowerBound + 8
@@ -144,16 +144,16 @@ private func patched(_ path: [String], _ edit: (inout Data, Box, MappedFile) thr
     let a = tempURL("a.m4a")
     defer { try? FileManager.default.removeItem(at: a) }
     try Data([0, 0, 0, 8] + Array("free".utf8) + [0, 0, 0, 0] + Array("mdat".utf8) + [1, 2, 3, 4]).write(to: a)
-    let f = try MappedFile(a)
+    let f = try ByteReader(a)
     let boxes = try Boxes.children(of: 0..<f.count, in: f)
     #expect(boxes.count == 2)
     #expect(boxes[1].size == 12 && boxes[1].body == 16..<20)
     try Data([0, 0, 0, 1] + Array("free".utf8) + [0, 0, 0, 0, 0, 0, 0, 20, 9, 9, 9, 9]).write(to: a)
-    let f2 = try MappedFile(a)
+    let f2 = try ByteReader(a)
     let b2 = try Boxes.children(of: 0..<f2.count, in: f2)
     #expect(b2[0].headerSize == 16 && b2[0].size == 20 && b2[0].body == 16..<20)
     try Data([0, 0, 0, 1] + Array("free".utf8) + [0, 0, 0, 0, 0, 0, 0, 99, 9, 9, 9, 9]).write(to: a)
-    let f3 = try MappedFile(a)
+    let f3 = try ByteReader(a)
     #expect(throws: MP4Error.self) { try Boxes.children(of: 0..<f3.count, in: f3) }
 }
 
@@ -165,7 +165,7 @@ private func patched(_ path: [String], _ edit: (inout Data, Box, MappedFile) thr
     #expect(mp4.indexAtEnd == false)
 
     // Rebuild the file with moov after mdat, shifting chunk offsets accordingly.
-    let f = try MappedFile(a)
+    let f = try ByteReader(a)
     let top = try Boxes.children(of: 0..<f.count, in: f)
     let ftyp = try #require(top.first { $0.type == "ftyp" })
     let moov = try #require(top.first { $0.type == "moov" })

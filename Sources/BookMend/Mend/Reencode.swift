@@ -177,7 +177,7 @@ public enum Reencode {
 
     /// The whole `ftyp` box of a file.
     private static func fileType(of url: URL) throws -> Data {
-        let f = try MappedFile(url)
+        let f = try ByteReader(url)
         guard let ftyp = try Boxes.children(of: 0..<f.count, in: f).first, ftyp.type == "ftyp" else {
             throw MP4Error.malformed("ftyp")
         }
@@ -205,7 +205,7 @@ public enum Reencode {
 
         init(_ url: URL) throws {
             let audio = try MP4Audio(url)
-            let f = try MappedFile(url)
+            let f = try ByteReader(url)
             let lists = try FoundLists.read(f, moov: audio.moov)
             let sound = audio.soundDuration
             let target = ChapterList.cleaned(
@@ -224,7 +224,7 @@ public enum Reencode {
             if let list = lists.nero, !target.isEmpty {
                 let wanted = ChapterList.cut(target, to: ChapterList.neroTitleLimit)
                 if !ChapterList.same(list.chapters, wanted), let chpl = NeroList.box(wanted, header: list.header) {
-                    let local = MappedFile(data: data)
+                    let local = ByteReader(data: data)
                     guard let box = try Boxes.children(of: 0..<local.count, in: local).first,
                           let old = try Boxes.child("chpl", of: box, in: local) else { throw MP4Error.malformed("udta") }
                     try MoovEdit.apply([MoovEdit.Change(range: old.start..<(old.start + old.size), bytes: chpl, parents: [box])],
@@ -242,10 +242,10 @@ public enum Reencode {
     /// gapless info (`iTunSMPB`): the original's describes the old encoding's priming and length.
     private static func finish(_ temp: URL, userData: Data?, ftyp: Data) throws {
         let audio = try MP4Audio(temp)
-        let f = try MappedFile(temp)
+        let f = try ByteReader(temp)
         var moov = try f.bytes(audio.moov.start..<(audio.moov.start + audio.moov.size))
         if let userData {
-            let local = MappedFile(data: moov)
+            let local = ByteReader(data: moov)
             guard let top = try Boxes.children(of: 0..<local.count, in: local).first else { throw MP4Error.malformed("moov") }
             let old = try Boxes.child("udta", of: top, in: local)
             var fresh: (item: Data, meta: Data)?
@@ -491,7 +491,7 @@ public enum Reencode {
             return try await track.load(.timeRange).duration
         }.seconds
         guard abs(playable - length) <= lengthTolerance else { throw Refused("the new file is not as long as the original") }
-        let lists = try FoundLists.read(try MappedFile(temp), moov: audio.moov)
+        let lists = try FoundLists.read(try ByteReader(temp), moov: audio.moov)
         let quickTimeRight = plan.quickTime.isEmpty
             ? !lists.hasQuickTime
             : lists.quickTime.map { ChapterList.same($0, plan.quickTime, within: lengthTolerance) } == true

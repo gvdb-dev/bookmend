@@ -16,7 +16,7 @@ private func book(seconds: Double = 30) throws -> URL {
 
 private func lists(_ url: URL) throws -> (quickTime: [Chapter]?, nero: [Chapter]?) {
     let audio = try MP4Audio(url)
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     return (try ChapterList.quickTime(f, audio), try ChapterList.nero(f, audio))
 }
 
@@ -25,7 +25,7 @@ private func chapters(_ list: [(Double, String)]) -> [Chapter] {
 }
 
 private func topTypes(_ url: URL) throws -> [String] {
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     return try Boxes.children(of: 0..<f.count, in: f).map(\.type)
 }
 
@@ -33,7 +33,7 @@ private func topTypes(_ url: URL) throws -> [String] {
 private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
     let a = try MP4Audio(before), b = try MP4Audio(after)
     guard a.packets.sizes == b.packets.sizes, a.packets.times == b.packets.times else { return false }
-    let fa = try MappedFile(before), fb = try MappedFile(after)
+    let fa = try ByteReader(before), fb = try ByteReader(after)
     for i in 0..<a.packets.sizes.count {
         let x = a.packets.offsets[i]..<(a.packets.offsets[i] + a.packets.sizes[i])
         let y = b.packets.offsets[i]..<(b.packets.offsets[i] + b.packets.sizes[i])
@@ -222,7 +222,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
     #expect(matches(try lists(url).quickTime, expected))
     #expect(try lists(url).nero == nil)
     #expect(try topTypes(url) == (try topTypes(original)))
-    #expect(try MappedFile(url).count == (try MappedFile(original).count))
+    #expect(try ByteReader(url).count == (try ByteReader(original).count))
     #expect(try soundIsUntouched(original, url))
     #expect(matches(try await avChapters(url), expected, within: 0.01))
     try Undo.revert(url, with: try #require(outcome.undo))
@@ -290,7 +290,7 @@ private func matches(_ a: [Chapter]?, _ b: [Chapter], within: Double = 0.001) ->
 
 /// The bytes of every track but the audio and the chapter text track.
 private func otherTracks(_ url: URL) throws -> [Data] {
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     let audio = try MP4Audio(url)
     let text = try ChapterTrack.find(in: f, moov: audio.moov)?.trak.start
     let audioTrak = try MP4Audio.audioTrack(of: audio.moov, in: f)?.trak.start
@@ -313,7 +313,7 @@ private func otherTracks(_ url: URL) throws -> [Data] {
 }
 
 private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     return try ChapterTrack.find(in: f, moov: try MP4Audio(url).moov)?.editList?.segments.map { ($0.duration, $0.mediaTime) }
 }
 
@@ -324,7 +324,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
     let outcome = try Mender.mend(url, only: [.chapters])
     #expect(outcome.mended == [.chaptersBroken])
     #expect(matches(try lists(url).quickTime, chapters([(0, "A"), (10, "B")])))
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     let mvhd = try #require(try Boxes.find(["moov", "mvhd"], in: f))
     let movieScale = Double(try f.u32(at: mvhd.body.lowerBound + 12))
     let segments = try #require(try elst(url))
@@ -408,7 +408,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D")])
     try Fixtures.addNeroChapters(url, [(0, "Alpha"), (10, "Beta"), (20, "Gamma")])
     // The last top-level box says size 0: it runs to the end of the file.
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     let last = try #require(try Boxes.children(of: 0..<f.count, in: f).last)
     #expect(last.type == "mdat")
     let h = try FileHandle(forUpdating: url)
@@ -434,7 +434,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     try Fixtures.addQuickTimeChapters(url, [(0, "A"), (10, "B"), (10, "C"), (20, "D")])
     try Fixtures.addNeroChapters(url, [(0, "Alpha"), (10, "Beta"), (20, "Gamma")])
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     let last = try #require(try Boxes.children(of: 0..<f.count, in: f).last)
     let h = try FileHandle(forUpdating: url)
     try h.seek(toOffset: UInt64(last.start))
@@ -442,7 +442,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
     // Sparse: the last box now runs past 4 GB, and takes next to no room on disk.
     try h.truncate(atOffset: UInt64(UInt32.max) + (1 << 20))
     try h.close()
-    #expect(try Boxes.children(of: 0..<(try MappedFile(url).count), in: try MappedFile(url)).last!.size > Int(UInt32.max))
+    #expect(try Boxes.children(of: 0..<(try ByteReader(url).count), in: try ByteReader(url)).last!.size > Int(UInt32.max))
     let modified = try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
 
     let outcome = try Mender.mend(url, only: [.chapters])
@@ -451,7 +451,7 @@ private func elst(_ url: URL) throws -> [(UInt64, Int64)]? {
     #expect(outcome.refused.allSatisfy { $0.1.contains("no stated size") })
     // Not written: neither changed in place nor replaced.
     #expect(try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date == modified)
-    #expect(try MappedFile(url).u32(at: last.start) == 0)
+    #expect(try ByteReader(url).u32(at: last.start) == 0)
 }
 
 // MARK: Crafted files

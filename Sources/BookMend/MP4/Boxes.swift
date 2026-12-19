@@ -17,7 +17,7 @@ enum Boxes {
 
     /// The boxes directly inside `range`. Size 0 runs to the end of the range,
     /// size 1 means a 64-bit size follows the type.
-    static func children(of range: Range<Int>, in f: MappedFile) throws -> [Box] {
+    static func children(of range: Range<Int>, in f: ByteReader) throws -> [Box] {
         guard range.lowerBound >= 0, range.upperBound <= f.count else {
             throw MP4Error.malformed("range \(range)")
         }
@@ -48,7 +48,7 @@ enum Boxes {
     }
 
     /// Follows `path` (first match at each level) from the top of the file.
-    static func find(_ path: [String], in f: MappedFile) throws -> Box? {
+    static func find(_ path: [String], in f: ByteReader) throws -> Box? {
         guard path.count <= maxDepth else { throw MP4Error.malformed(path.joined(separator: "/")) }
         var range = 0..<f.count
         var found: Box?
@@ -61,7 +61,7 @@ enum Boxes {
     }
 
     /// First child of `parent` with the given type.
-    static func child(_ type: String, of parent: Box, in f: MappedFile) throws -> Box? {
+    static func child(_ type: String, of parent: Box, in f: ByteReader) throws -> Box? {
         try children(of: parent.body, in: f).first { $0.type == type }
     }
 }

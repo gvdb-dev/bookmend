@@ -115,7 +115,7 @@ public enum Undo {
     public static func restores(_ record: UndoRecord, from file: URL) throws -> Bool {
         var hasher = SHA256()
         do {
-            try reconstruct(record, from: try MappedFile(file)) { hasher.update(bufferPointer: $0) }
+            try reconstruct(record, from: try ByteReader(file)) { hasher.update(bufferPointer: $0) }
         } catch UndoError.didNotRestore {
             return false
         }
@@ -163,8 +163,8 @@ public enum Undo {
         guard FileManager.default.createFile(atPath: rebuilt.path, contents: nil) else { throw UndoError.didNotRestore }
         let out = try FileHandle(forWritingTo: rebuilt)
         defer { try? out.close() }
-        do { // the mapping ends here, before the copy is replaced
-            let current = try MappedFile(copy)
+        do { // the file read is closed here, before the copy is replaced
+            let current = try ByteReader(copy)
             let fd = out.fileDescriptor
             try reconstruct(record, from: current) { piece in
                 var done = 0
@@ -189,7 +189,7 @@ public enum Undo {
     /// the original layout (or, with no layout, the whole of `current`), with the sound changes
     /// laid over them at their offsets. Throws `didNotRestore` when the record does not fit
     /// `current`: a box it names is missing, or a change overlaps another or lies outside.
-    static func reconstruct(_ record: UndoRecord, from current: MappedFile,
+    static func reconstruct(_ record: UndoRecord, from current: ByteReader,
                             _ sink: (UnsafeRawBufferPointer) throws -> Void) throws {
         var overlay = try Overlay(record.soundChanges)
         guard let layout = record.originalLayout else {

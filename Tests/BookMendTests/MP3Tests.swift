@@ -101,7 +101,7 @@ private func write(_ data: Data) throws -> URL {
     let url = try write(data)
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
-    let file = try MappedFile(url)
+    let file = try ByteReader(url)
     let crc = try #require(mp3.frames.first { $0.offset == crcAt })
     #expect(crc.hasCRC)
     let plain = mp3.frames[2]
@@ -120,7 +120,7 @@ private func write(_ data: Data) throws -> URL {
     let url = try write(Fixtures.makeMP3(frames: 100))
     defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: Undo.fileURL(for: url)) }
     let mp3 = try MP3Audio(url)
-    let file = try MappedFile(url)
+    let file = try ByteReader(url)
     let decoder = try PacketDecoder(mp3SampleRate: 44100, channels: 2)
     var statuses: [DecodeResult] = []
     for f in mp3.frames { statuses.append(decoder.decode(try file.bytes(f.offset..<f.offset + f.size))) }
@@ -139,7 +139,7 @@ private func decodeLoop(stereo: Bool, mainDataBegin: [Int: Int] = [:]) throws ->
     let mp3 = try MP3Audio(url)
     #expect(mp3.channels == (stereo ? 2 : 1))
     #expect(mp3.frames[0].sideInfoSize == (stereo ? 32 : 17))
-    let file = try MappedFile(url)
+    let file = try ByteReader(url)
     let decoder = try PacketDecoder(mp3SampleRate: mp3.sampleRate, channels: mp3.channels)
     func run(_ range: Range<Int>) throws -> [DecodeResult] {
         try mp3.frames[range].map { decoder.decode(try file.bytes($0.offset..<$0.offset + $0.size)) }

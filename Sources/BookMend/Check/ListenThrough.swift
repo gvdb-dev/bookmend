@@ -64,7 +64,7 @@ public enum ListenThrough {
             findings.append(Finding(fault: .notHandled, detail: "The sound is not AAC with one or two channels.", spans: []))
             return ListenResult(findings: findings, completed: true, listened: false, damagedPackets: [])
         }
-        let file = try MappedFile(url)
+        let file = try ByteReader(url)
         let table = mp4.packets
         let (bad, completed) = try run(count: table.sizes.count, pace: pace, progress: progress, isCancelled: isCancelled) { i in
             // Packets of other sample descriptions need another decoder; they are left out.
@@ -85,7 +85,7 @@ public enum ListenThrough {
     ) throws -> ListenResult {
         let mp3 = try MP3Audio(url)
         let decoder = try PacketDecoder(mp3SampleRate: mp3.sampleRate, channels: mp3.channels)
-        let file = try MappedFile(url)
+        let file = try ByteReader(url)
         let frames = mp3.frames
         let (bad, completed) = try run(count: frames.count, pace: pace, progress: progress, isCancelled: isCancelled) { i in
             let f = frames[i]

@@ -11,8 +11,8 @@ M4B with 300 chapters, a book in 300 MP3 parts.
 2. Searching a list inside a loop: no `contains`, `first(where:)` or `filter` over a long
    list inside a loop over a long list.
 3. Redoing everything: a change to one book redoes that book, not the library.
-4. Loading everything: audio is streamed or mapped, never read whole into memory; sizes
-   from a file never decide an allocation without a cap.
+4. Loading everything: audio is streamed, never read whole into memory, and never mapped (a
+   drive that goes ends the program); sizes from a file never decide an allocation without a cap.
 5. Many small writes: no whole file rewritten per item.
 6. Long work can report progress and be stopped.
 

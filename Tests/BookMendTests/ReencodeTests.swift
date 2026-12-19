@@ -41,20 +41,20 @@ private func playableLength(_ url: URL) async throws -> Double {
 
 private func userData(_ url: URL) throws -> Data? {
     let audio = try MP4Audio(url)
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     guard let udta = try Boxes.child("udta", of: audio.moov, in: f) else { return nil }
     return try f.bytes(udta.start..<(udta.start + udta.size))
 }
 
 private func fileType(_ url: URL) throws -> Data? {
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     guard let ftyp = try Boxes.children(of: 0..<f.count, in: f).first, ftyp.type == "ftyp" else { return nil }
     return try f.bytes(ftyp.start..<(ftyp.start + ftyp.size))
 }
 
 private func lists(_ url: URL) throws -> (quickTime: [Chapter]?, nero: [Chapter]?) {
     let audio = try MP4Audio(url)
-    let f = try MappedFile(url)
+    let f = try ByteReader(url)
     return (try ChapterList.quickTime(f, audio), try ChapterList.nero(f, audio))
 }
 

@@ -74,9 +74,9 @@ private enum Real {
 
     static func clock(_ seconds: Double) -> String { Finding.clock(seconds) }
 
-    /// The process's physical footprint (`task_vm_info`). Not `resident_size`: that counts the
-    /// clean pages of a memory-mapped file the listen has read, which the system can drop at
-    /// any time and which are not memory the listen holds (about 570 MB for The Housemaid).
+    /// The process's physical footprint (`task_vm_info`). Not `resident_size`: that counts
+    /// clean pages too, which the system can drop at any time and which are not memory the
+    /// listen holds.
     static func residentBytes() -> Int {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -129,7 +129,7 @@ private enum Real {
 
     /// The chapter list a player would use, read with BookMend's own readers.
     static func chapters(of url: URL) throws -> (chosen: [Chapter], quickTime: [Chapter]?, nero: [Chapter]?) {
-        let f = try MappedFile(url)
+        let f = try ByteReader(url)
         let audio = try MP4Audio(url)
         let q = try ChapterList.quickTime(f, audio)
         let n = try ChapterList.nero(f, audio)
@@ -220,7 +220,7 @@ struct RealFileTests {
         // The movie box comes before the sound.
         let audio = try MP4Audio(clone)
         #expect(!audio.indexAtEnd)
-        let top = try Boxes.children(of: 0..<(try MappedFile(clone).count), in: MappedFile(clone)).map(\.type)
+        let top = try Boxes.children(of: 0..<(try ByteReader(clone).count), in: ByteReader(clone)).map(\.type)
         #expect(top.firstIndex(of: "moov")! < top.firstIndex(of: "mdat")!)
         let faults = try QuickCheck.findings(for: clone).map(\.fault)
         #expect(!faults.contains(.indexAtEnd))

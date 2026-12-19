@@ -136,21 +136,11 @@ public enum SafeUpdate {
         else { throw SafeUpdateError.locked(name) }
     }
 
-    /// SHA-256 of the file as lowercase hex, read in 4 MB pieces. Each piece is read and
-    /// hashed inside its own autorelease pool: the reads hand back autoreleased buffers, and a
-    /// thread with no run loop (the command line's) would otherwise keep every one of them.
+    /// SHA-256 of the file as lowercase hex, read in 4 MB pieces.
     public static func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
+        let f = try ByteReader(url)
         var hasher = SHA256()
-        var more = true
-        while more {
-            more = try autoreleasepool {
-                guard let chunk = try handle.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty else { return false }
-                hasher.update(data: chunk)
-                return true
-            }
-        }
+        try f.forEachPiece(of: 0..<f.count, size: 4 * 1024 * 1024) { hasher.update(bufferPointer: $0) }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

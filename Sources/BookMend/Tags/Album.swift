@@ -5,7 +5,7 @@ public enum Album {
     /// The album, trimmed. Nil when the file has none, it is empty, or the tags cannot be read.
     /// Never throws.
     public static func read(_ url: URL) -> String? {
-        guard let f = try? MappedFile(url) else { return nil }
+        guard let f = try? ByteReader(url) else { return nil }
         let text: String?
         if (try? f.u32(at: 0)).map({ $0 >> 8 == 0x49_4433 }) == true {
             text = try? id3(f)
@@ -16,7 +16,7 @@ public enum Album {
         return trimmed
     }
 
-    private static func mp4(_ f: MappedFile) throws -> String? {
+    private static func mp4(_ f: ByteReader) throws -> String? {
         guard let ilst = try TrackNumbers.ilst(f) else { return nil }
         for item in try Boxes.children(of: ilst.body, in: f) where try f.u32(at: item.start + 4) == 0xA961_6C62 {
             guard let data = try Boxes.child("data", of: item, in: f), data.body.count > 8 else { continue }
@@ -27,7 +27,7 @@ public enum Album {
         return nil
     }
 
-    private static func id3(_ f: MappedFile) throws -> String? {
+    private static func id3(_ f: ByteReader) throws -> String? {
         try TrackNumbers.id3Frames(f).first(where: { $0.id == "TALB" }).map { TrackNumbers.decodeText($0.body) }
     }
 }

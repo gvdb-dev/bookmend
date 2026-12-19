@@ -51,7 +51,7 @@ enum IndexMend {
             }
         }
         guard fixIndex || fixLength else { return nil }
-        let box = try moov ?? MappedFile(url).bytes(original.moov.start..<(original.moov.start + original.moov.size))
+        let box = try moov ?? ByteReader(url).bytes(original.moov.start..<(original.moov.start + original.moov.size))
         return Plan(fixIndex: fixIndex, fixLength: fixLength, moov: box, original: original)
     }
 
@@ -100,7 +100,7 @@ enum IndexMend {
         if let silence {
             for (k, i) in silence.replaced.enumerated() { silent[i] = silence.edits[k].replacement }
         }
-        let was = try MappedFile(source), now = try MappedFile(copy)
+        let was = try ByteReader(source), now = try ByteReader(copy)
         for i in 0..<a.sizes.count {
             let x = a.offsets[i]..<(a.offsets[i] + a.sizes[i])
             let y = b.offsets[i]..<(b.offsets[i] + b.sizes[i])

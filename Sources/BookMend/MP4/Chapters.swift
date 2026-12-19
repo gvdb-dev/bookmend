@@ -22,12 +22,12 @@ public enum ChapterList {
     static let neroTitleLimit = 255
     static let quickTimeTitleLimit = 0xFFFF - 12
 
-    static func quickTime(_ f: MappedFile, _ audio: MP4Audio) throws -> [Chapter]? {
+    static func quickTime(_ f: ByteReader, _ audio: MP4Audio) throws -> [Chapter]? {
         guard let track = try ChapterTrack.find(in: f, moov: audio.moov) else { return nil }
         return try track.chapters(in: f)
     }
 
-    static func nero(_ f: MappedFile, _ audio: MP4Audio) throws -> [Chapter]? {
+    static func nero(_ f: ByteReader, _ audio: MP4Audio) throws -> [Chapter]? {
         try NeroList.find(in: f, moov: audio.moov)?.chapters
     }
 
@@ -143,7 +143,7 @@ struct FoundLists {
     var hasQuickTime: Bool { quickTime != nil || quickTimeUnreadable }
     var hasNero: Bool { nero != nil || neroUnreadable }
 
-    static func read(_ f: MappedFile, moov: Box) throws -> FoundLists {
+    static func read(_ f: ByteReader, moov: Box) throws -> FoundLists {
         var out = FoundLists()
         do {
             out.track = try ChapterTrack.find(in: f, moov: moov)
@@ -199,7 +199,7 @@ struct ChapterTrack {
     let editList: EditList?
 
     /// `fileSize` bounds the sample offsets: the size of `f` unless `f` holds only a `moov`.
-    static func find(in f: MappedFile, moov: Box, fileSize: Int? = nil) throws -> ChapterTrack? {
+    static func find(in f: ByteReader, moov: Box, fileSize: Int? = nil) throws -> ChapterTrack? {
         guard let audio = try MP4Audio.audioTrack(of: moov, in: f),
               let tref = try Boxes.child("tref", of: audio.trak, in: f),
               let chap = try Boxes.child("chap", of: tref, in: f) else { return nil }
@@ -219,7 +219,7 @@ struct ChapterTrack {
     }
 
     /// Handler "text" or "sbtl", or a first sample entry "text" or "tx3g".
-    private static func isText(_ trak: Box, in f: MappedFile) throws -> Bool {
+    private static func isText(_ trak: Box, in f: ByteReader) throws -> Bool {
         guard let mdia = try Boxes.child("mdia", of: trak, in: f) else { return false }
         if let hdlr = try Boxes.child("hdlr", of: mdia, in: f), hdlr.body.count >= 12 {
             let handler = try f.u32(at: hdlr.body.lowerBound + 8)
@@ -233,7 +233,7 @@ struct ChapterTrack {
         return entry.type == "text" || entry.type == "tx3g"
     }
 
-    private static func editList(of trak: Box, in f: MappedFile) throws -> EditList? {
+    private static func editList(of trak: Box, in f: ByteReader) throws -> EditList? {
         guard let edts = try Boxes.child("edts", of: trak, in: f),
               let elst = try Boxes.child("elst", of: edts, in: f) else { return nil }
         guard elst.body.count >= 8 else { throw MP4Error.malformed("chapter track elst") }
@@ -253,7 +253,7 @@ struct ChapterTrack {
         return EditList(box: elst, wide: wide, segments: segments)
     }
 
-    private static func read(_ trak: Box, position: Int, tkhd: Box, in f: MappedFile, fileSize: Int) throws -> ChapterTrack {
+    private static func read(_ trak: Box, position: Int, tkhd: Box, in f: ByteReader, fileSize: Int) throws -> ChapterTrack {
         let path = "chapter track"
         guard let mdia = try Boxes.child("mdia", of: trak, in: f),
               let mdhd = try Boxes.child("mdhd", of: mdia, in: f), mdhd.body.count >= 20,
@@ -335,7 +335,7 @@ struct ChapterTrack {
                             editList: try editList(of: trak, in: f))
     }
 
-    func titles(in f: MappedFile) throws -> [String] {
+    func titles(in f: ByteReader) throws -> [String] {
         try samples.map { s in
             guard s.size >= 2 else { return "" }
             let length = min(Int(try f.u16(at: s.offset)), s.size - 2)
@@ -343,7 +343,7 @@ struct ChapterTrack {
         }
     }
 
-    func chapters(in f: MappedFile) throws -> [Chapter] {
+    func chapters(in f: ByteReader) throws -> [Chapter] {
         zip(starts, try titles(in: f)).map { Chapter(start: Double($0) / Double(timescale), title: $1) }
     }
 
@@ -373,7 +373,7 @@ struct NeroList {
     let header: Data
     let chapters: [Chapter]
 
-    static func find(in f: MappedFile, moov: Box) throws -> NeroList? {
+    static func find(in f: ByteReader, moov: Box) throws -> NeroList? {
         guard let udta = try Boxes.child("udta", of: moov, in: f),
               let chpl = try Boxes.child("chpl", of: udta, in: f) else { return nil }
         let body = chpl.body

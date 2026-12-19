@@ -52,7 +52,7 @@ enum ChapterMend {
         guard found.contains(where: { $0.fault == .chaptersDisagree || $0.fault == .chaptersBroken }) else { return nil }
 
         let audio = try MP4Audio(url)
-        let f = try MappedFile(url)
+        let f = try ByteReader(url)
         let lists = try FoundLists.read(f, moov: audio.moov)
         let sound = audio.soundDuration
         let qt = lists.quickTime, neroChapters = lists.nero?.chapters
@@ -165,7 +165,7 @@ enum ChapterMend {
     /// `appendAt` (the size of the file now) when the QuickTime track gets new samples. Chunk
     /// offsets are those of the file as it is, with the `mdat` appended.
     static func rewrite(_ moov: Data, plan: Plan, appendAt: Int) throws -> (moov: Data, samples: Data?) {
-        let f = MappedFile(data: moov)
+        let f = ByteReader(data: moov)
         guard let top = try Boxes.children(of: 0..<f.count, in: f).first, top.type == "moov" else {
             throw MP4Error.malformed("new moov")
         }
@@ -186,7 +186,7 @@ enum ChapterMend {
         return (out, samples)
     }
 
-    private static func quickTimeChanges(_ write: QuickTimeWrite, plan: Plan, moov: Box, in f: MappedFile,
+    private static func quickTimeChanges(_ write: QuickTimeWrite, plan: Plan, moov: Box, in f: ByteReader,
                                          appendAt: Int) throws -> ([MoovEdit.Change], Data?) {
         guard let track = try ChapterTrack.find(in: f, moov: moov, fileSize: appendAt), track.position == write.position,
               let mdia = try Boxes.child("mdia", of: track.trak, in: f),
@@ -316,8 +316,8 @@ enum ChapterMend {
         guard samples.count <= Int(UInt32.max) - 8 else { throw MP4Error.malformed("chapter samples") }
         var resized: ResizedHeader?
         var size: (at: Int, value: UInt32)?
-        do { // the mapping ends here, before the file is written
-            let f = try MappedFile(file)
+        do { // the file read is closed here, before it is written
+            let f = try ByteReader(file)
             let top = try Boxes.children(of: 0..<f.count, in: f)
             if let last = top.last, try f.u32(at: last.start) == 0 {
                 guard last.size <= Int(UInt32.max) else { throw MP4Error.malformed("size-0 box too large") }
@@ -343,7 +343,7 @@ enum ChapterMend {
     /// within 1 ms), and those lists show no chapter fault. A refused list is left as it was.
     static func check(_ copy: URL, plan: Plan) throws {
         let audio = try MP4Audio(copy)
-        let lists = try FoundLists.read(try MappedFile(copy), moov: audio.moov)
+        let lists = try FoundLists.read(try ByteReader(copy), moov: audio.moov)
         guard lists.hasQuickTime == plan.hadQuickTime, lists.hasNero == plan.hadNero else {
             throw SilenceMend.VerifyError("a chapter list was added or lost")
         }

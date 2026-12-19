@@ -92,7 +92,7 @@ public enum Mender {
         // chapter changes are made to the same `moov` as the length, then it is placed once.
         let name = url.lastPathComponent
         let before = try SafeUpdate.sha256(of: url)
-        let size = try MappedFile(url).count
+        let size = try ByteReader(url).count
         var layout: [UndoBox]?
         var indexRefused = false
         var record: UndoRecord?
@@ -105,7 +105,7 @@ public enum Mender {
                     var resized: ChapterMend.ResizedHeader?
                     let boxesBefore = try Self.topLevelCount(of: copy)
                     if let chapters {
-                        let (changed, samples) = try ChapterMend.rewrite(moov, plan: chapters, appendAt: try MappedFile(copy).count)
+                        let (changed, samples) = try ChapterMend.rewrite(moov, plan: chapters, appendAt: try ByteReader(copy).count)
                         moov = changed
                         if let samples {
                             resized = try ChapterMend.append(samples: samples, to: copy)
@@ -217,14 +217,14 @@ public enum Mender {
     }
 
     private static func topLevelCount(of url: URL) throws -> Int {
-        let f = try MappedFile(url)
+        let f = try ByteReader(url)
         return try Boxes.children(of: 0..<f.count, in: f).count
     }
 
     /// The whole `moov` box of a file, as it is.
     private static func movieBox(of url: URL) throws -> Data {
         let moov = try MP4Audio(url).moov
-        return try MappedFile(url).bytes(moov.start..<(moov.start + moov.size))
+        return try ByteReader(url).bytes(moov.start..<(moov.start + moov.size))
     }
 
     private struct NothingChanged: Error {}
@@ -319,7 +319,7 @@ enum SilenceMend {
         guard let config = mp4.config else { return .refused("the sound is not AAC") }
         if config.objectType == 5 || config.objectType == 29 { return .refused("HE-AAC is not mended yet") }
         let table = mp4.packets
-        let file = try MappedFile(url)
+        let file = try ByteReader(url)
         var edits: [Edit] = []
         var replaced: [Int] = []
         for i in Set(damaged).sorted() {
@@ -339,7 +339,7 @@ enum SilenceMend {
 
     private static func planMP3(_ url: URL, damaged: [Int]) throws -> Plan {
         let mp3 = try MP3Audio(url)
-        let file = try MappedFile(url)
+        let file = try ByteReader(url)
         let frames = mp3.frames
         var edits: [Edit] = []
         var replaced: [Int] = []
@@ -391,7 +391,7 @@ enum SilenceMend {
     /// `relocated` is true when the index was moved in the same update: sizes and times must
     /// still match, but offsets are the copy's own (the caller checks the bytes at them).
     static func check(_ copy: URL, plan: Plan, originalSize: Int, relocated: Bool = false) throws {
-        let file = try MappedFile(copy)
+        let file = try ByteReader(copy)
         if !relocated {
             guard file.count == originalSize else { throw VerifyError("the mended copy changed size") }
             for edit in plan.edits {

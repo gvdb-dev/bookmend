@@ -116,7 +116,7 @@ enum Grouping {
 
     /// True for an MP4 file with a QuickTime or Nero chapter list.
     static func hasChapters(_ url: URL) -> Bool {
-        guard url.pathExtension.lowercased() != "mp3", let f = try? MappedFile(url), let audio = try? MP4Audio(url) else {
+        guard url.pathExtension.lowercased() != "mp3", let f = try? ByteReader(url), let audio = try? MP4Audio(url) else {
             return false
         }
         let quickTime = (try? ChapterList.quickTime(f, audio)) ?? nil

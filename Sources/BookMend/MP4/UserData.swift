@@ -4,12 +4,12 @@ import Foundation
 /// `meta/ilst` whose `name` is `iTunSMPB`.
 enum UserData {
     /// `meta` is a full box: its children start after version and flags.
-    private static func ilst(of meta: Box, in f: MappedFile) throws -> Box? {
+    private static func ilst(of meta: Box, in f: ByteReader) throws -> Box? {
         guard meta.body.count >= 4 else { return nil }
         return try Boxes.children(of: (meta.body.lowerBound + 4)..<meta.body.upperBound, in: f).first { $0.type == "ilst" }
     }
 
-    static func gaplessItem(in f: MappedFile, udta: Box) throws -> Box? {
+    static func gaplessItem(in f: ByteReader, udta: Box) throws -> Box? {
         guard let meta = try Boxes.child("meta", of: udta, in: f), let ilst = try ilst(of: meta, in: f) else { return nil }
         for item in try Boxes.children(of: ilst.body, in: f) where item.type == "----" {
             for part in try Boxes.children(of: item.body, in: f) where part.type == "name" && part.body.count >= 4 {
@@ -23,7 +23,7 @@ enum UserData {
     /// `fresh` is nil. Without one of its own, the item goes at the end of its `ilst`, in a new
     /// `ilst` at the end of its `meta`, or (with no `meta`) `fresh.meta` goes at its end.
     static func withGapless(_ udta: Data, from fresh: (item: Data, meta: Data)?) throws -> Data {
-        let f = MappedFile(data: udta)
+        let f = ByteReader(data: udta)
         guard let box = try Boxes.children(of: 0..<f.count, in: f).first, box.type == "udta" else {
             throw MP4Error.malformed("udta")
         }

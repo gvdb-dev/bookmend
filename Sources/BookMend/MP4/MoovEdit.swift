@@ -35,7 +35,7 @@ enum MoovEdit {
     }
 
     private static func grow(_ box: Box, by delta: Int, in data: inout Data) throws {
-        let f = MappedFile(data: data)
+        let f = ByteReader(data: data)
         if box.headerSize == 16 {
             let size = Int(try f.u64(at: box.start + 8)) + delta
             guard size >= 16 else { throw MP4Error.malformed(box.type) }
