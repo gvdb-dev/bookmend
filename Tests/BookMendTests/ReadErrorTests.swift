@@ -139,47 +139,149 @@ private final class Output {
 
 // MARK: Books
 
-@Test func filesThatCannotBeReadAreNotSortedIntoBooks() throws {
+private func isDenied(_ error: Error) -> Bool { (error as? POSIXError)?.code == .EACCES }
+
+private func shown(_ walk: LibraryWalk) -> [[String]] { walk.books.map { $0.files.map(\.lastPathComponent) } }
+
+private func problems(_ walk: LibraryWalk) -> [String] { walk.problems.map { ($0.path as NSString).lastPathComponent } }
+
+@Test func aFileThatCannotBeReadHidesNoOtherBook() throws {
     let dir = try makeFolder()
     defer { try? FileManager.default.removeItem(at: dir) }
-    // Three parts by album, whose names say nothing; a whole book with chapters; another folder.
-    for (n, name) in ["Opening", "The Road", "Rain"].enumerated() { try mp3(dir, "Book/\(name).mp3", frames: 40 + n, album: "Rain") }
-    let whole = dir.appendingPathComponent("Book/Whole.m4b")
-    try Fixtures.makeAAC(at: whole, seconds: 2)
-    try Fixtures.addNeroChapters(whole, [(0, "One"), (1, "Two")])
-    for n in 1...2 { try mp3(dir, "Other/Part \(n).mp3", frames: 40) }
-    let before = Library.books(at: dir)
-    #expect(before.books.map(\.files.count).sorted() == [1, 2, 3])
-    #expect(before.problems.isEmpty)
+    // Four separate books in each folder: by name, by an album of their own, and by chapters.
+    for name in ["Ash", "Birch", "Cedar", "Dogwood"] { try mp3(dir, "Names/\(name).mp3", frames: 40) }
+    for n in 1...4 { try mp3(dir, "Albums/Tree \(n).mp3", frames: 40, album: "Tree \(n)") }
+    for n in 1...4 {
+        let url = dir.appendingPathComponent("Chapters/Tree \(n).m4b")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Fixtures.makeAAC(at: url, seconds: 2)
+        try Fixtures.addNeroChapters(url, [(0, "One"), (1, "Two")])
+    }
+    for (folder, name) in [("Names", "Cedar.mp3"), ("Albums", "Tree 3.mp3"), ("Chapters", "Tree 3.m4b")] {
+        let at = dir.appendingPathComponent(folder)
+        let before = Library.books(at: at)
+        #expect(before.books.count == 4 && before.problems.isEmpty, "\(folder)")
+        try lock(at.appendingPathComponent(name))
+        let walk = Library.books(at: at)
+        #expect(shown(walk) == shown(before), "\(folder): \(shown(walk))")
+        #expect(problems(walk) == [name], "\(folder): \(walk.problems)")
+        #expect(walk.completed)
+    }
+}
 
-    let locked = dir.appendingPathComponent("Book/The Road.mp3")
-    try lock(locked)
+@Test func aPartThatCannotBeReadStaysInTheBookItsNameFits() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // Two books in one folder whose names have one pattern, told apart by their albums.
+    for n in 1...8 { try mp3(dir, String(format: "%02d.mp3", n), frames: 40 + n, album: n < 5 ? "Rain" : "Snow") }
+    let whole = Library.books(at: dir)
+    #expect(whole.books.map(\.files.count) == [4, 4])
+    for n in [1, 3, 6] {
+        let part = dir.appendingPathComponent(String(format: "%02d.mp3", n))
+        try lock(part)
+        let walk = Library.books(at: dir)
+        #expect(walk.books == whole.books, "\(n): \(shown(walk))")
+        #expect(walk.books.map(\.title) == ["Rain", "Snow"], "\(n)")
+        #expect(problems(walk) == [part.lastPathComponent])
+        let its = try #require(n < 5 ? walk.books.first : walk.books.last)
+        #expect(throws: POSIXError.self) { try Parts.findings(for: its) }
+        try lock(part, false)
+    }
+    // No part can be read: still one book, by its names.
+    for n in 1...8 { try lock(dir.appendingPathComponent(String(format: "%02d.mp3", n))) }
+    #expect(Library.books(at: dir).books.map(\.files.count) == [8])
+}
+
+@Test func aPartWhoseNameFitsNoBookIsNotCalledMissing() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // Joined by their track numbers: their names say nothing.
+    for (n, name) in ["Ash", "Birch", "Cedar"].enumerated() { try mp3(dir, "\(name).mp3", frames: 40 + n, track: "\(n + 1)/3") }
+    #expect(Library.books(at: dir).books.map(\.files.count) == [3])
+    let birch = dir.appendingPathComponent("Birch.mp3")
+    try lock(birch)
     let walk = Library.books(at: dir)
-    // Not a book of two parts and a book of one.
-    #expect(walk.books.map { $0.files.map(\.lastPathComponent) } == [["Whole.m4b"], ["Part 1.mp3", "Part 2.mp3"]])
-    #expect(walk.problems.map { ($0.path as NSString).lastPathComponent } == ["The Road.mp3"])
-    #expect(walk.completed)
+    #expect(shown(walk) == [["Ash.mp3", "Cedar.mp3"], ["Birch.mp3"]])
+    #expect(problems(walk) == ["Birch.mp3"])
+    let joined = try #require(walk.books.first)
+    #expect { try Parts.findings(for: joined) } throws: {
+        isDenied($0) && (($0 as? POSIXError)?.userInfo[NSFilePathErrorKey] as? String)?.hasSuffix("/Birch.mp3") == true
+    }
+    // With nothing beside it that cannot be read, the part is missing.
+    try FileManager.default.removeItem(at: birch)
+    #expect(try Parts.findings(for: joined).map(\.fault) == [.partMissing])
+}
 
-    // Alone in its folder it is a book, whatever its tags say.
-    try lock(locked, false)
-    let alone = dir.appendingPathComponent("Alone/Road.mp3")
-    try mp3(dir, "Alone/Road.mp3", frames: 40, album: "Rain")
-    try lock(alone)
-    let again = Library.books(at: dir)
-    #expect(again.books.first { $0.files.map(\.lastPathComponent) == ["Road.mp3"] }?.title == "Road")
-    #expect(again.problems.map { ($0.path as NSString).lastPathComponent } == ["Road.mp3"])
+@Test func aFileAloneInItsFolderIsABookWhateverItsTags() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "Road.mp3", frames: 40, album: "Rain")
+    try lock(dir.appendingPathComponent("Road.mp3"))
+    let walk = Library.books(at: dir)
+    #expect(walk.books.map(\.title) == ["Road"])
+    #expect(problems(walk) == ["Road.mp3"])
 }
 
 @Test func aDiscThatCannotBeListedIsNotLeftOutOfItsBook() throws {
     let dir = try makeFolder()
-    let second = dir.appendingPathComponent("CD2")
+    let book = dir.appendingPathComponent("Rain")
+    let second = book.appendingPathComponent("CD2")
     defer { try? lock(second, false); try? FileManager.default.removeItem(at: dir) }
-    for disc in 1...3 { for n in 1...2 { try mp3(dir, "CD\(disc)/0\(n).mp3", frames: 40) } }
-    #expect(Library.books(at: dir).books.map(\.files.count) == [6])
+    for disc in 1...3 { for n in 1...2 { try mp3(book, "CD\(disc)/0\(n).mp3", frames: 40) } }
+    try mp3(book, "Interview.mp3", frames: 40)
+    try mp3(dir, "Snow/Snow.mp3", frames: 40)
+    #expect(Library.books(at: dir).books.map(\.files.count) == [6, 1, 1])
     try lock(second)
     let walk = Library.books(at: dir)
-    #expect(walk.books.isEmpty, "\(walk.books.map(\.relativePaths))")
-    #expect(walk.problems.map { ($0.path as NSString).lastPathComponent } == ["CD2"])
+    // Only the disc book is held back, and it is named, so what is known of it can be kept.
+    #expect(shown(walk) == [["Interview.mp3"], ["Snow.mp3"]])
+    #expect(problems(walk) == ["CD2", "Rain"])
+    let check = Output()
+    #expect(check.run(["check", dir.path]) == 2)
+    #expect(check.err.contains("\(book.path): ") && check.err.contains("\(second.path): "), "\(check.err)")
+    try lock(second, false)
+
+    // A part that cannot be read in a disc folder is known by its name: the book is whole.
+    let part = second.appendingPathComponent("01.mp3")
+    try lock(part)
+    let again = Library.books(at: dir)
+    #expect(again.books.map(\.files.count) == [6, 1, 1])
+    let discs = try #require(again.books.first)
+    #expect { try Parts.findings(for: discs) } throws: { isDenied($0) }
+    // The command line names the part, not only the book.
+    let named = Output()
+    #expect(named.run(["check", dir.path]) == 2)
+    #expect(named.err.contains("\(book.path): CD2/01.mp3 cannot be read ("), "\(named.err)")
+}
+
+@Test func anEntryWhoseKindIsNotKnownIsAProblem() throws {
+    let dir = try makeFolder()
+    defer { try? lock(dir, false); try? FileManager.default.removeItem(at: dir) }
+    for n in 1...2 { try mp3(dir, "0\(n).mp3", frames: 40) }
+    try mp3(dir, "More/a.mp3", frames: 40)
+    // The names can be listed, and nothing more can be asked.
+    let denied = ReadProbe(asking: { if $0.hasSuffix("/01.mp3") || $0.hasSuffix("/More") { throw POSIXError(.EACCES) } })
+    ReadProbe.$current.withValue(denied) {
+        let walk = Library.books(at: dir)
+        #expect(shown(walk) == [["01.mp3", "02.mp3"]])
+        #expect(problems(walk) == ["01.mp3", "More"])
+        let check = Output()
+        #expect(check.run(["check", dir.path]) == 2)
+        #expect(check.err.contains("01.mp3: ") && check.err.contains("More: "), "\(check.err)")
+    }
+}
+
+@Test func aPathThatCannotBeAskedAboutIsNotCalledAbsent() throws {
+    let dir = try makeFolder()
+    let inner = dir.appendingPathComponent("Locked")
+    defer { try? lock(inner, false); try? FileManager.default.removeItem(at: dir) }
+    try mp3(inner, "a.mp3", frames: 40)
+    try lock(inner)
+    let file = inner.appendingPathComponent("a.mp3")
+    #expect(Library.books(at: file).problems.map(\.reason).allSatisfy { !$0.contains("no such") })
+    let check = Output()
+    #expect(check.run(["check", file.path]) == 2)
+    #expect(!check.err.contains("no such"), "\(check.err)")
 }
 
 // MARK: Plans
@@ -196,6 +298,60 @@ private final class Output {
     #expect {
         try Mender.reencodeParts(in: dir, dryRun: true)
     } throws: { if case PartsError.unreadable("01.m4a", _) = $0 { true } else { false } }
+}
+
+@Test func aPartAnUndoCannotAskAboutIsNotCalledLost() throws {
+    let dir = try makeFolder()
+    let second = dir.appendingPathComponent("CD2")
+    defer { try? lock(second, false); try? FileManager.default.removeItem(at: dir) }
+    for disc in 1...2 { for n in [1, 10] { try mp3(dir, "CD\(disc)/Part \(n).mp3", frames: 40 + n + disc) } }
+    let book = try #require(Library.books(at: dir).books.first)
+    let before = try names(second)
+    _ = try Mender.mendParts(of: book, order: .names, dryRun: false)
+    #expect(try names(second) != before)
+    let mended = try #require(Library.books(at: dir).books.first)
+    let journal = try #require(Mender.existingPartsJournal(for: mended))
+    try lock(second)
+    #expect { try Mender.unmendParts(journal: journal) } throws: {
+        guard case PartsError.stranded(let lines) = $0 else { return false }
+        return !lines.isEmpty && lines.allSatisfy { !$0.contains("cannot be found") && $0.contains("CD2/") && $0.contains("ermission") }
+    }
+    // The undo file still knows them.
+    try lock(second, false)
+    #expect(try Mender.unmendParts(journal: journal).isEmpty)
+    #expect(try names(second) == before)
+}
+
+@Test(arguments: ["kept", "undo", "folder"])
+func anUnmendSaysWhatItCouldNotAskAbout(what: String) throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "a.mp3", frames: 40)
+    let url = dir.appendingPathComponent("a.mp3")
+    let name = what == "kept" ? Reencode.keptURL(for: url).lastPathComponent
+        : what == "undo" ? Undo.fileURL(for: url).lastPathComponent : dir.lastPathComponent
+    let probe = ReadProbe(asking: { if $0.hasSuffix("/" + name) { throw POSIXError(.EIO) } })
+    for path in what == "folder" ? [dir.path] : [dir.path, url.path] {
+        let run = Output()
+        let code = ReadProbe.$current.withValue(probe) { run.run(["unmend", path]) }
+        #expect(code == 2, "\(path)")
+        #expect(run.err.contains(name + ": "), "\(run.err)")
+        #expect(!run.out.contains("nothing to undo"), "\(run.out)")
+    }
+}
+
+@Test func anUnmendOfAReencodeSaysWhatItCouldNotRead() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try mp3(dir, "a.mp3", frames: 40)
+    let url = dir.appendingPathComponent("a.mp3")
+    try FileManager.default.copyItem(at: url, to: Reencode.keptURL(for: url))
+    let undoFile = Undo.fileURL(for: url)
+    try Data("{}".utf8).write(to: undoFile)
+    try lock(undoFile)
+    let run = Output()
+    #expect(run.run(["unmend", dir.path]) == 2)
+    #expect(run.err.contains(undoFile.lastPathComponent + ": "), "\(run.err)")
 }
 
 @Test func anUndoFileThatCannotBeReadIsAnError() throws {

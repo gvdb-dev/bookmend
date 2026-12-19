@@ -3,9 +3,10 @@ import Foundation
 /// What a walk of a file or folder found.
 public struct LibraryWalk: Sendable {
     public var books: [Book]
-    /// What could not be read, and why. Books that a file or disc folder named here may be part
-    /// of are not in `books`: the files beside it with no chapter list, or the disc folders beside
-    /// it. A book whose title alone could not be read is, under its file's or folder's name.
+    /// What could not be read, and why. A file named here is still in `books`: with the parts its
+    /// name fits, else as a book of its own. `Parts.findings` throws for a book with such a part.
+    /// The files of a disc folder that cannot be listed are not known, so its book is not in
+    /// `books`, and the book's folder is named here as well as the disc folder.
     public var problems: [(path: String, reason: String)]
     /// Total bytes of the books' files, for estimates.
     public var bytes: Int
@@ -58,7 +59,9 @@ public enum Library {
         var walker = Walker(progress: progress, isCancelled: isCancelled)
         var isDirectory: ObjCBool = false
         if !FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) {
-            walker.problems.append((url.path, "no such file or folder"))
+            var why = "no such file or folder"
+            do { _ = try FileCheck.exists(url) } catch { why = Mender.reason(error) }
+            walker.problems.append((url.path, why))
         } else if isDirectory.boolValue {
             walker.walk(url, key: url.standardizedFileURL.resolvingSymlinksInPath().path, isRoot: true)
         } else if isAudio(url.lastPathComponent) {
@@ -104,7 +107,8 @@ struct FolderEntries {
     var folders: [URL] = []
     /// The size of each of `files` the listing gave.
     var sizes: [URL: Int] = [:]
-    /// Audio files, by name, whose kind could not be read: they may or may not belong here.
+    /// Entries whose kind could not be read, the audio files by name (which are in `files` too)
+    /// and others, which may be folders.
     var unreadable: [(url: URL, error: Error)] = []
 
     private static let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
@@ -114,18 +118,21 @@ struct FolderEntries {
     init(_ folder: URL, real: String? = nil) throws {
         let at = real.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? folder
         let listed = try FileManager.default.contentsOfDirectory(at: at, includingPropertiesForKeys: Self.keys)
-        var entries: [(name: String, values: URLResourceValues)] = []
+        var entries: [(name: String, values: URLResourceValues?)] = []
         for item in listed {
             let name = item.lastPathComponent
             if name.hasPrefix(".") { continue }
-            do { entries.append((name, try item.resourceValues(forKeys: Set(Self.keys)))) } catch {
-                // One that has gone since the listing is not there.
-                if Library.isAudio(name), !FileCheck.saysMissing(error) {
-                    unreadable.append((folder.appendingPathComponent(name, isDirectory: false), error))
-                }
+            do { entries.append((name, try FileCheck.values(of: item, Set(Self.keys)))) } catch {
+                if FileCheck.saysMissing(error) { continue } // gone since the listing
+                unreadable.append((folder.appendingPathComponent(name, isDirectory: false), error))
+                if Library.isAudio(name) { entries.append((name, nil)) }
             }
         }
         for (name, values) in entries.sorted(by: { Parts.naturalLess($0.name, $1.name) }) {
+            guard let values else {
+                files.append(folder.appendingPathComponent(name, isDirectory: false))
+                continue
+            }
             guard values.isSymbolicLink != true else { continue }
             if values.isDirectory == true {
                 // Built from the folder's own URL, so paths keep the form the caller gave.
@@ -174,6 +181,8 @@ private struct Walker {
         folders += 1
         files += entries.files.count
         sizes.merge(entries.sizes) { a, _ in a }
+        problems += entries.unreadable.sorted { Parts.naturalLess($0.url.lastPathComponent, $1.url.lastPathComponent) }
+            .map { ($0.url.path, Mender.reason($0.error)) }
         report()
         return entries
     }
@@ -211,13 +220,7 @@ private struct Walker {
         var lostDiscs: Set<URL> = []
         for sub in entries.folders where Grouping.discNumber(sub.lastPathComponent) != nil {
             if stop() { return }
-            do {
-                let e = try list(sub)
-                if e.unreadable.isEmpty { discListings[sub] = e } else {
-                    problems += e.unreadable.map { ($0.url.path, Mender.reason($0.error)) }
-                    lostDiscs.insert(sub)
-                }
-            } catch {
+            do { discListings[sub] = try list(sub) } catch {
                 problems.append((sub.path, Mender.reason(error)))
                 lostDiscs.insert(sub)
             }
@@ -225,24 +228,32 @@ private struct Walker {
         var subfolders = entries.folders
         let discs = Grouping.discs(in: entries.folders) { discListings[$0] }
         var discBook: [URL] = []
-        if discs.count >= 2 || !lostDiscs.isEmpty {
-            let taken = lostDiscs.union(discs.map(\.folder))
+        subfolders.removeAll { lostDiscs.contains($0) }
+        if discs.count + lostDiscs.count >= 2 {
+            let taken = Set(discs.map(\.folder))
             subfolders.removeAll { taken.contains($0) }
-            // With a disc that cannot be read, the book would have only some of its files.
-            if lostDiscs.isEmpty { discBook = discs.flatMap(\.files) }
+            if lostDiscs.isEmpty { discBook = discs.flatMap(\.files) } else {
+                // The book would have only some of its files. It is named, so that what is known of
+                // it from before can be kept.
+                let names = lostDiscs.map(\.lastPathComponent).sorted(by: Parts.naturalLess).joined(separator: ", ")
+                problems.append((folder.path, "the book in its disc folders is left out, because \(names) cannot be read"))
+            }
         }
         var albums: [URL: String?] = [:]
         var unreadable = entries.unreadable
         let groups = Grouping.books(entries.files, albums: &albums, unreadable: &unreadable, isCancelled: isCancelled)
-        problems += unreadable.map { ($0.url.path, Mender.reason($0.error)) }
+        problems += unreadable.dropFirst(entries.unreadable.count).map { ($0.url.path, Mender.reason($0.error)) }
         guard let groups else {
             stopped = true
             return
         }
         let before = books.count
         if !discBook.isEmpty { add(root: folder, files: discBook) }
+        let lost = Set(unreadable.map(\.url))
         for group in groups {
-            add(root: group.count == 1 ? group[0] : folder, files: group, album: albums[group[0]])
+            // The first file's album: the first that could be read, when some could not.
+            let first = group.first { !lost.contains($0) } ?? group[0]
+            add(root: group.count == 1 ? group[0] : folder, files: group, album: albums[first])
         }
         if books.count > before { report() }
         let base = key.hasSuffix("/") ? key : key + "/"

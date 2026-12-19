@@ -71,7 +71,9 @@ func walk(_ paths: [String], books: Bool = true) -> Walk {
     for path in paths {
         var isDirectory: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDirectory) else {
-            result.problems.append((path, "no such file or folder"))
+            var why = "no such file or folder"
+            do { _ = try FileCheck.exists(URL(fileURLWithPath: path)) } catch { why = reason(error) }
+            result.problems.append((path, why))
             continue
         }
         let url = URL(fileURLWithPath: path)
@@ -115,13 +117,18 @@ private func walkFolder(_ folder: URL, display: String, into result: inout Walk)
     result.folders.append(Item(url: folder, display: display))
     result.folderNames[realPath(folder)] = display
     for url in entries.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
-        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
         let name = url.lastPathComponent
         let shown = display == "/" ? "/" + name : display + "/" + name
-        if values?.isSymbolicLink == true { continue }
-        if values?.isDirectory == true {
+        let values: URLResourceValues
+        do { values = try FileCheck.values(of: url, [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]) } catch {
+            // It may be a folder of books. One that has gone since the listing is not there.
+            if !FileCheck.saysMissing(error) { result.problems.append((shown, reason(error))) }
+            continue
+        }
+        if values.isSymbolicLink == true { continue }
+        if values.isDirectory == true {
             walkFolder(url, display: shown, into: &result)
-        } else if values?.isRegularFile == true, isAudioName(name), result.isNew(url) {
+        } else if values.isRegularFile == true, isAudioName(name), result.isNew(url) {
             result.files.append(Item(url: url, display: shown))
         }
     }

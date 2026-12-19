@@ -119,7 +119,7 @@ final class Runner {
     func checkBook(_ named: NamedBook) {
         do {
             report(named.name, try Parts.findings(for: named.book), files: named.book.relativePaths)
-        } catch { problem(named.name, bookReason(error)) }
+        } catch { problem(named.name, bookReason(error, in: named.book)) }
     }
 
     func report(_ path: String, _ findings: [Finding], files: [String]? = nil) {
@@ -193,7 +193,7 @@ final class Runner {
 
         do {
             let undoFile = undoFileURL(for: item.url)
-            if FileManager.default.fileExists(atPath: undoFile.path), try !Undo.isUnfinished(undoFile, for: item.url) {
+            if try FileCheck.exists(undoFile), try !Undo.isUnfinished(undoFile, for: item.url) {
                 // An earlier mend is still undoable: only refuse when this one would change the file.
                 let probe = try Mender.mend(item.url, only: fileMends, dryRun: true, listen: heard)
                 guard probe.mended.first != nil || probe.refused.first != nil else { return }
@@ -245,7 +245,7 @@ final class Runner {
         guard options.mends.contains(.parts) || reencode else { return }
         var (book, name) = named
         let findings: [Finding]
-        do { findings = try Parts.findings(for: book) } catch { return problem(name, bookReason(error)) }
+        do { findings = try Parts.findings(for: book) } catch { return problem(name, bookReason(error, in: book)) }
         var result = FileReport(file: name, findings: findings, files: book.relativePaths)
         defer { reports.append(result); if !result.refused.isEmpty { raise(1) } }
         guard !findings.isEmpty else { return }
@@ -278,7 +278,7 @@ final class Runner {
             if outcome.refused.isEmpty && !outcome.reencoded.isEmpty { result.mended.append(.mixedFormats) }
             if options.dryRun && !outcome.reencoded.isEmpty { raise(1) }
         } catch {
-            let why = bookReason(error)
+            let why = bookReason(error, in: book)
             result.refused.append(Refusal(fault: .mixedFormats, reason: why))
             say("\(name): not mended: \(why)")
         }
@@ -316,7 +316,7 @@ final class Runner {
             if options.dryRun { raise(1); return nil }
             return renamed(book, outcome)
         } catch {
-            let why = bookReason(error)
+            let why = bookReason(error, in: book)
             for f in mendable { result.refused.append(Refusal(fault: f.fault, reason: why)) }
             say("\(name): not mended: \(why)")
             return nil
@@ -354,13 +354,15 @@ final class Runner {
             // A file whose mend is still to be undone is not done yet.
             switch revertReencode(item, explicit: given.contains(item.display)) {
             case .failed: reverted.insert(item.url.standardizedFileURL.path)
-            case .done where !FileManager.default.fileExists(atPath: undoFileURL(for: item.url).path):
+            case .done where (try? FileCheck.exists(undoFileURL(for: item.url))) == false:
                 reverted.insert(item.url.standardizedFileURL.path)
             default: break
             }
         }
         each(first.folders) { folder in
-            for journal in Mender.partsJournals(in: folder.url) { unmendJournal(journal, name: folder.display) }
+            do {
+                for journal in try Mender.journals(in: folder.url) { unmendJournal(journal, name: folder.display) }
+            } catch { problem(folder.display, reason(error)) }
         }
         let second = walk(options.paths, books: false)
         each(second.files.filter { !reverted.contains($0.url.standardizedFileURL.path) }) {
@@ -400,15 +402,22 @@ final class Runner {
     private func revertReencode(_ item: Item, explicit: Bool) -> Reverted {
         let fm = FileManager.default
         let kept = Reencode.keptURL(for: item.url)
-        guard fm.fileExists(atPath: kept.path) else { return .none }
         let name = item.display
         let undoFile = undoFileURL(for: item.url)
-        if fm.fileExists(atPath: undoFile.path) {
-            do {
+        /// The file being asked about or read, for the problem line.
+        var asked = kept
+        do {
+            guard try FileCheck.exists(kept) else { return .none }
+            asked = undoFile
+            if try FileCheck.exists(undoFile) {
                 let data = try Data(contentsOf: undoFile)
-                guard let record = try? JSONDecoder().decode(UndoRecord.self, from: data),
-                      try SafeUpdate.sha256(of: kept) == record.sha256After else { return .none }
-            } catch { return refuse(reason(error)) }
+                guard let record = try? JSONDecoder().decode(UndoRecord.self, from: data) else { return .none }
+                asked = kept
+                guard try SafeUpdate.sha256(of: kept) == record.sha256After else { return .none }
+            }
+        } catch {
+            problem(shown(asked, beside: item), reason(error))
+            return .failed
         }
         func refuse(_ why: String) -> Reverted {
             say("\(name): not unmended: \(why)")
@@ -458,6 +467,12 @@ final class Runner {
         }
     }
 
+    /// The path of a file beside `item`, as the user would write it.
+    private func shown(_ url: URL, beside item: Item) -> String {
+        item.display.hasSuffix(item.url.lastPathComponent)
+            ? item.display.dropLast(item.url.lastPathComponent.count) + url.lastPathComponent : url.path
+    }
+
     private func unmendFile(_ item: Item, explicit: Bool) {
         let name = item.display
         let undoFile = undoFileURL(for: item.url)
@@ -467,7 +482,9 @@ final class Runner {
             unmendReports.append(UnmendReport(file: name, unmended: false, note: why))
             raise(1)
         }
-        guard fm.fileExists(atPath: undoFile.path) else {
+        let isThere: Bool
+        do { isThere = try FileCheck.exists(undoFile) } catch { return problem(shown(undoFile, beside: item), reason(error)) }
+        guard isThere else {
             if explicit {
                 say("\(name): nothing to undo")
                 unmendReports.append(UnmendReport(file: name, unmended: false, note: "nothing to undo"))
@@ -478,7 +495,7 @@ final class Runner {
         do {
             record = try JSONDecoder().decode(UndoRecord.self, from: try Data(contentsOf: undoFile))
         } catch {
-            return problem(undoFile.path.replacingOccurrences(of: item.url.path, with: name), reason(error))
+            return problem(shown(undoFile, beside: item), reason(error))
         }
         do {
             try Undo.revert(item.url, with: record)
@@ -499,8 +516,13 @@ final class Runner {
     }
 }
 
-/// `reason`, for an error from a call on one book: the library's own text says "this folder".
-func bookReason(_ error: Error) -> String {
+/// `reason`, for an error from a call on one book: the library's own text says "this folder", and
+/// an error in reading a file does not say which.
+func bookReason(_ error: Error, in book: Book) -> String {
+    if let path = (error as? POSIXError)?.userInfo[NSFilePathErrorKey] as? String {
+        let part = zip(book.files, book.relativePaths).first { $0.0.path == path }?.1
+        return "\(part ?? (path as NSString).lastPathComponent) cannot be read (\(reason(error)))"
+    }
     if case PartsError.undoFirst = error { return "This book has an undo file from an earlier mend. Undo that first." }
     return reason(error)
 }

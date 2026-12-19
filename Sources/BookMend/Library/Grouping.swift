@@ -42,35 +42,40 @@ enum Grouping {
     /// Each album tag read is put in `albums`. `isCancelled` is asked before each file whose
     /// tags are read; nil when it returned true.
     ///
-    /// Files that cannot be read now are put in `unreadable` (it may hold some already, which are
-    /// not in `files`). Any file without chapters may belong with one of those, so then only the
-    /// files with chapters are given as books: never a book with only some of its files.
+    /// Files that cannot be read now are put in `unreadable` (it may hold some of `files` already).
+    /// Only their names are known, so one goes where the nearest file with the same pattern of
+    /// name went, if that is a book in parts or a file with no album. Any other is a book of its own.
     static func books(_ files: [URL], albums: inout [URL: String?], unreadable: inout [(url: URL, error: Error)],
                       isCancelled: () -> Bool) -> [[URL]]? {
+        var lost = Set(unreadable.map(\.url))
+        for url in lost { albums[url] = .some(nil) }
         // One file is a book of its own, whatever its tags say: nothing to read.
-        if files.count == 1, unreadable.isEmpty { return [files] }
+        if files.count == 1 { return [files] }
+        func lose(_ url: URL, _ error: Error) {
+            unreadable.append((url, error))
+            lost.insert(url)
+            albums[url] = .some(nil)
+        }
         // A file with a chapter list is a whole book: no rule joins it to another.
         var chaptered: Set<URL> = []
-        for url in files {
+        for url in files where !lost.contains(url) {
             if isCancelled() { return nil }
             do {
                 if try hasChapters(url) { chaptered.insert(url) }
-            } catch { unreadable.append((url, error)) }
+            } catch { lose(url, error) }
         }
-        let whole = files.filter(chaptered.contains).map { [$0] }
-        if !unreadable.isEmpty { return whole }
         var groups: [[URL]] = []
         var left: [URL] = []
 
         // Same album.
         var byAlbum: [String: [URL]] = [:]
         var albumKeys: [String] = []
-        for url in files where !chaptered.contains(url) {
+        for url in files where !chaptered.contains(url) && !lost.contains(url) {
             if isCancelled() { return nil }
             let read: String?
             do { read = try Album.tag(of: url) } catch {
-                unreadable.append((url, error))
-                return whole
+                lose(url, error)
+                continue
             }
             albums[url] = .some(read)
             guard let album = read else { left.append(url); continue }
@@ -80,6 +85,7 @@ enum Grouping {
         }
         // An album no other file shares is a book of its own.
         groups += albumKeys.map { byAlbum[$0]! }
+        if !lost.isEmpty { place(lost, among: files, groups: &groups, left: &left) }
 
         // Same name apart from numbers.
         var bySkeleton: [String: [URL]] = [:]
@@ -95,12 +101,12 @@ enum Grouping {
 
         // Track numbers.
         var numbered: [(URL, TrackNumber)] = []
-        for url in left {
+        for url in left where !lost.contains(url) {
             if isCancelled() { return nil }
             let numbers: TrackNumber
             do { numbers = try TrackNumbers.numbers(in: ByteReader(url)) } catch {
-                unreadable.append((url, error))
-                return whole
+                lose(url, error)
+                continue
             }
             if numbers.track != nil { numbered.append((url, numbers)) }
         }
@@ -113,6 +119,38 @@ enum Grouping {
 
         groups += (left + chaptered).map { [$0] }
         return groups
+    }
+
+    /// Puts the files that could not be read in a group of `groups`, in `left`, or in a group of
+    /// their own, by the rule of `books`.
+    private static func place(_ lost: Set<URL>, among files: [URL], groups: inout [[URL]], left: inout [URL]) {
+        let index = Dictionary(files.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        var home: [URL: Int] = [:]
+        for (i, group) in groups.enumerated() { for url in group { home[url] = i } }
+        let isLeft = Set(left)
+        /// The places in `files` of those that were read, by the pattern of their names.
+        var read: [String: [Int]] = [:]
+        for (i, url) in files.enumerated() where !lost.contains(url) {
+            if let s = skeleton(url.lastPathComponent) { read[s, default: []].append(i) }
+        }
+        var changed: Set<Int> = []
+        for url in files where lost.contains(url) {
+            let at = index[url]!
+            let near = skeleton(url.lastPathComponent).flatMap { read[$0] }?.min { abs($0 - at) < abs($1 - at) }
+            guard let near = near.map({ files[$0] }), !isLeft.contains(near) else {
+                left.append(url) // with others of its pattern, if any
+                continue
+            }
+            // A file that is a whole book says nothing of the next one: the names may be a series.
+            if let group = home[near], groups[group].count > 1 {
+                groups[group].append(url)
+                changed.insert(group)
+            } else {
+                groups.append([url])
+            }
+        }
+        for i in changed { groups[i].sort { index[$0]! < index[$1]! } }
+        left.sort { index[$0]! < index[$1]! }
     }
 
     private struct Pair: Hashable {

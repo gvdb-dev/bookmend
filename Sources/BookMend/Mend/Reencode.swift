@@ -81,8 +81,7 @@ public enum Reencode {
         try checkExtension(url)
         try SafeUpdate.checkReplaceable(url)
         let kept = keptURL(for: url)
-        var info = stat()
-        if lstat(kept.path, &info) == 0 { throw Refused(keptReason) }
+        if try FileCheck.exists(kept, link: true) { throw Refused(keptReason) }
 
         let plan = try Plan(url)
         let ftyp = try fileType(of: url)
@@ -166,8 +165,9 @@ public enum Reencode {
     /// by the file's identity, the CLI because the user names the file).
     public static func revert(_ url: URL) throws {
         let kept = keptURL(for: url)
+        guard try FileCheck.exists(kept, link: true) else { throw RevertError.noOriginal(kept.path) }
         var info = stat()
-        guard lstat(kept.path, &info) == 0 else { throw RevertError.noOriginal(kept.path) }
+        guard lstat(kept.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard info.st_mode & S_IFMT == S_IFREG else { throw RevertError.notAFile(kept.path) }
         guard Darwin.rename(kept.path, url.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

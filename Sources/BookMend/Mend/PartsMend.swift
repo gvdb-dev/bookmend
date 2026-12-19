@@ -180,7 +180,8 @@ extension Mender {
     }
 
     /// As `partsJournals`, but a folder that is there and cannot be listed throws.
-    private static func journals(in folder: URL) throws -> [URL] {
+    package static func journals(in folder: URL) throws -> [URL] {
+        try ReadProbe.current?.asking(folder.path)
         let names: [String]
         do { names = try FileManager.default.contentsOfDirectory(atPath: folder.path) } catch {
             if FileCheck.saysMissing(error) { return [] }
@@ -430,7 +431,7 @@ extension Mender {
         -> (remaining: PartsUndoFile, stranded: [String], notes: [String]) {
         let fm = FileManager.default
         func url(_ n: String) -> URL { folder.appendingPathComponent(n) }
-        func exists(_ n: String) -> Bool { fm.fileExists(atPath: url(n).path) }
+        func exists(_ n: String) throws -> Bool { try FileCheck.exists(url(n)) }
         var remaining = record
         remaining.renames = []
         remaining.trashed = []
@@ -438,15 +439,22 @@ extension Mender {
         var notes: [String] = []
 
         // Where each part is now. The phase says which names to look under.
-        struct Located { var rename: PartsUndoFile.Rename; var current: String; var hidden: Bool }
+        // `taken` says that another file has the old name.
+        struct Located { var rename: PartsUndoFile.Rename; var current: String; var hidden: Bool; var taken: Bool }
         var moving: [Located] = []
         for r in record.renames where record.phase != .planned {
-            if exists(r.temp) { moving.append(Located(rename: r, current: r.temp, hidden: true)); continue }
-            let other = record.phase == .toTemp ? r.from : r.to
-            if exists(other) {
-                if record.phase == .toFinal { moving.append(Located(rename: r, current: r.to, hidden: false)) }
-            } else {
-                stranded.append("\(r.from) cannot be found, neither as \(r.temp) nor as \(other)")
+            do {
+                let taken = try exists(r.from)
+                if try exists(r.temp) { moving.append(Located(rename: r, current: r.temp, hidden: true, taken: taken)); continue }
+                let other = record.phase == .toTemp ? r.from : r.to
+                if try exists(other) {
+                    if record.phase == .toFinal { moving.append(Located(rename: r, current: r.to, hidden: false, taken: taken)) }
+                } else {
+                    stranded.append("\(r.from) cannot be found, neither as \(r.temp) nor as \(other)")
+                    remaining.renames.append(r)
+                }
+            } catch {
+                stranded.append("\(r.from) was not put back: its folder cannot be read now (\(reason(error)))")
                 remaining.renames.append(r)
             }
         }
@@ -455,7 +463,7 @@ extension Mender {
         var blocked: [Located] = []
         while true {
             let freed = Set(moving.filter { !$0.hidden }.map { $0.current.lowercased() })
-            let now = moving.filter { exists($0.rename.from) && !freed.contains($0.rename.from.lowercased()) }
+            let now = moving.filter { $0.taken && !freed.contains($0.rename.from.lowercased()) }
             if now.isEmpty { break }
             blocked += now
             moving.removeAll { m in now.contains { $0.rename == m.rename } }
@@ -481,7 +489,7 @@ extension Mender {
             let r = m.rename
             remaining.renames.append(r)
             var where_ = m.current
-            if m.hidden, record.phase == .toFinal, !exists(r.to), (try? fm.moveItem(at: url(r.temp), to: url(r.to))) != nil {
+            if m.hidden, record.phase == .toFinal, (try? exists(r.to)) == false, (try? fm.moveItem(at: url(r.temp), to: url(r.to))) != nil {
                 try? moveSidecar(r.sidecar, r.temp, r.to, in: folder)
                 where_ = r.to
             }
@@ -512,17 +520,13 @@ extension Mender {
                     notes.append("\(t.name) is no longer in the Trash, so it was not put back.")
                     continue
                 }
+                if try exists(t.name) {
+                    notes.append("\(t.name) was not put back: a file with that name is already in the folder.")
+                    remaining.trashed.append(t)
+                    continue
+                }
+                try fm.moveItem(at: from, to: url(t.name))
             } catch {
-                notes.append("\(t.name) could not be put back: \(reason(error))")
-                remaining.trashed.append(t)
-                continue
-            }
-            if exists(t.name) {
-                notes.append("\(t.name) was not put back: a file with that name is already in the folder.")
-                remaining.trashed.append(t)
-                continue
-            }
-            do { try fm.moveItem(at: from!, to: url(t.name)) } catch {
                 notes.append("\(t.name) could not be put back: \(reason(error))")
                 remaining.trashed.append(t)
                 continue
@@ -538,21 +542,19 @@ extension Mender {
                 continue
             }
             guard let side = URL(string: text) else { continue }
-            do { guard try FileCheck.exists(side) else { continue } } catch {
+            do {
+                guard try FileCheck.exists(side) else { continue }
+                if try exists(sideName) {
+                    // The journal keeps it until the name is free, so the user is told how to free it.
+                    notes.append("The undo file of \(t.name) was not put back: a file with that name is already in the folder. "
+                                 + "Move or remove the file at \(sideName), then unmend again.")
+                    remaining.trashed.append(stays)
+                } else {
+                    try fm.moveItem(at: side, to: url(sideName))
+                }
+            } catch {
                 notes.append("The undo file of \(t.name) could not be put back: \(reason(error))")
                 remaining.trashed.append(stays)
-                continue
-            }
-            if exists(sideName) {
-                // The journal keeps it until the name is free, so the user is told how to free it.
-                notes.append("The undo file of \(t.name) was not put back: a file with that name is already in the folder. "
-                             + "Move or remove the file at \(sideName), then unmend again.")
-                remaining.trashed.append(stays)
-            } else {
-                do { try fm.moveItem(at: side, to: url(sideName)) } catch {
-                    notes.append("The undo file of \(t.name) could not be put back: \(reason(error))")
-                    remaining.trashed.append(stays)
-                }
             }
         }
         return (remaining, stranded, notes)
