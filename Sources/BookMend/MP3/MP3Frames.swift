@@ -38,6 +38,8 @@ public struct MP3Audio {
         let raw: UInt32
         let version: Int  // 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5
         let length: Int
+        /// Bits per second.
+        let bitrate: Int
         let sampleRate: Int
         let samples: Int
         let mono: Bool
@@ -76,7 +78,7 @@ public struct MP3Audio {
         let padding = Int(raw >> 9) & 1
         let length = (mpeg1 ? 144 : 72) * bitrate / rate + padding
         return .layer3(Header(
-            raw: raw, version: version, length: length, sampleRate: rate,
+            raw: raw, version: version, length: length, bitrate: bitrate, sampleRate: rate,
             samples: mpeg1 ? 1152 : 576, mono: (raw >> 6) & 3 == 3, hasCRC: (raw >> 16) & 1 == 0))
     }
 
@@ -122,82 +124,113 @@ public struct MP3Audio {
         return h.version == 3 ? Int((try f.u16(orNilAt: side) ?? 0) >> 7) : Int(try f.u8(orNilAt: side) ?? 0)
     }
 
-    private static func isXing(_ f: ByteReader, _ h: Header, at pos: Int) throws -> Bool {
+    /// The Xing, Info or VBRI tag a frame holds in place of sound, with the number of frames it
+    /// states (nil when it states none). Nil for a frame of sound.
+    private static func infoTag(_ f: ByteReader, _ h: Header, at pos: Int) throws -> (frames: Int?, Void)? {
         let after = pos + 4 + h.sideInfoSize
         for at in [after, after + 2] {
-            if let tag = try f.u32(orNilAt: at), tag == 0x5869_6E67 || tag == 0x496E_666F { return true }
-        }
-        return try f.u32(orNilAt: pos + 36) == 0x5642_5249
-    }
-
-    private static func scan(_ f: ByteReader) throws -> MP3Audio {
-        let start = try id3v2Length(f, at: 0)
-        // Tags at the end are not audio and not damage: ID3v1, the 227-byte TAG+ block
-        // before it, and an APEv2 tag (before or after those).
-        var end = f.count
-        var stripped = true
-        while stripped, end > start {
-            stripped = false
-            if end - start >= 128, let v1 = try f.u32(orNilAt: end - 128), v1 >> 8 == 0x54_4147 {
-                end -= 128
-                stripped = true
-            } else if end - start >= 227, let plus = try f.u32(orNilAt: end - 227), plus == 0x5441_472B {
-                end -= 227
-                stripped = true
-            } else if let a = try apeStart(f, endingAt: end), a >= start {
-                end = a
-                stripped = true
+            if let tag = try f.u32(orNilAt: at), tag == 0x5869_6E67 || tag == 0x496E_666F {
+                // Flags, the first for a frame count, then the count.
+                guard let flags = try f.u32(orNilAt: at + 4), flags & 1 != 0 else { return (nil, ()) }
+                return (try f.u32(orNilAt: at + 8).map(Int.init), ())
             }
         }
-        var pos = start
-        var found: [(pos: Int, header: Header, mainDataBegin: Int)] = []
+        // Version, delay and quality (2 bytes each), the bytes of sound, then the frames.
+        if try f.u32(orNilAt: pos + 36) == 0x5642_5249 { return (try f.u32(orNilAt: pos + 36 + 14).map(Int.init), ()) }
+        return nil
+    }
+
+    /// The bytes between the tags at the two ends of the file. Tags at the end are not audio and
+    /// not damage: ID3v1, the 227-byte TAG+ block before it, and an APEv2 tag (before or after those).
+    private static func betweenTags(_ f: ByteReader) throws -> Range<Int> {
+        let start = try id3v2Length(f, at: 0)
+        var end = f.count
+        while end > start {
+            if end - start >= 128, let v1 = try f.u32(orNilAt: end - 128), v1 >> 8 == 0x54_4147 {
+                end -= 128
+            } else if end - start >= 227, let plus = try f.u32(orNilAt: end - 227), plus == 0x5441_472B {
+                end -= 227
+            } else if let a = try apeStart(f, endingAt: end), a >= start {
+                end = a
+            } else {
+                break
+            }
+        }
+        return start..<end
+    }
+
+    /// The walk from frame to frame, which `scan` makes to the end and `outline` only begins.
+    private struct Walk {
+        let f: ByteReader
+        let end: Int
+        var pos: Int
+        /// The junk passed so far; `junkStart` is where junk that has not ended yet begins.
         var junk: [Range<Int>] = []
         var junkStart: Int?
         var sawOtherLayer = false
         var previous: (end: Int, header: Header)?
 
-        while pos < end {
-            // A tag in the middle of the stream: skip it, and it ends any junk before it.
-            let raw = try f.u32(orNilAt: pos) ?? 0 // too near the end for a frame or a tag
-            let tag = try raw >> 8 == 0x49_4433 ? id3v2Length(f, at: pos) : raw == 0x4150_4554 ? apeHeaderLength(f, at: pos) : 0
-            if tag > 0 {
-                if let s = junkStart { junk.append(s..<pos); junkStart = nil }
-                pos = min(pos + tag, end)
-                continue
-            }
-            switch parse(raw) {
-            case .layer3(let h) where pos + h.length <= end:
-                let next = pos + h.length
-                // Accepted when it ends the audio, continues an established stream, or is
-                // followed by another header of the same stream. Continuing needs the same
-                // version, rate, protection bit and mono/stereo as the previous frame.
-                let continues = previous.map {
-                    $0.end == pos && $0.header.sampleRate == h.sampleRate && $0.header.version == h.version
-                        && $0.header.hasCRC == h.hasCRC && $0.header.mono == h.mono
-                } ?? false
-                func followed() throws -> Bool {
-                    try layer3(f, at: next).map { $0.sampleRate == h.sampleRate && $0.version == h.version } ?? false
-                }
-                if try next == end || continues || followed() {
+        init(_ f: ByteReader, _ range: Range<Int>) {
+            self.f = f
+            pos = range.lowerBound
+            end = range.upperBound
+        }
+
+        /// The next frame, the one with a Xing, Info or VBRI tag too. Nil at the end.
+        mutating func next() throws -> (pos: Int, header: Header)? {
+            while pos < end {
+                // A tag in the middle of the stream: skip it, and it ends any junk before it.
+                let raw = try f.u32(orNilAt: pos) ?? 0 // too near the end for a frame or a tag
+                let tag = try raw >> 8 == 0x49_4433 ? id3v2Length(f, at: pos) : raw == 0x4150_4554 ? apeHeaderLength(f, at: pos) : 0
+                if tag > 0 {
                     if let s = junkStart { junk.append(s..<pos); junkStart = nil }
-                    try found.append((pos, h, mainDataBegin(f, h, at: pos)))
-                    previous = (next, h)
-                    pos = next
+                    pos = min(pos + tag, end)
                     continue
                 }
-            case .otherLayer:
-                sawOtherLayer = true
-            default:
-                break
+                switch parse(raw) {
+                case .layer3(let h) where pos + h.length <= end:
+                    let next = pos + h.length
+                    // Accepted when it ends the audio, continues an established stream, or is
+                    // followed by another header of the same stream. Continuing needs the same
+                    // version, rate, protection bit and mono/stereo as the previous frame.
+                    let continues = previous.map {
+                        $0.end == pos && $0.header.sampleRate == h.sampleRate && $0.header.version == h.version
+                            && $0.header.hasCRC == h.hasCRC && $0.header.mono == h.mono
+                    } ?? false
+                    func followed() throws -> Bool {
+                        try layer3(f, at: next).map { $0.sampleRate == h.sampleRate && $0.version == h.version } ?? false
+                    }
+                    if try next == end || continues || followed() {
+                        if let s = junkStart { junk.append(s..<pos); junkStart = nil }
+                        defer { pos = next }
+                        previous = (next, h)
+                        return (pos, h)
+                    }
+                case .otherLayer:
+                    sawOtherLayer = true
+                default:
+                    break
+                }
+                if junkStart == nil { junkStart = pos }
+                pos += 1
             }
-            if junkStart == nil { junkStart = pos }
-            pos += 1
+            if let s = junkStart { junk.append(s..<end); junkStart = nil }
+            return nil
         }
-        if let s = junkStart { junk.append(s..<end) }
 
-        guard !found.isEmpty else { throw sawOtherLayer ? MP3Error.notLayer3 : MP3Error.noFrames }
-        var audio = found
-        if try isXing(f, found[0].header, at: found[0].pos) { audio.removeFirst() }
+        /// Why there is no sound, when no frame was found.
+        var nothingFound: MP3Error { sawOtherLayer ? .notLayer3 : .noFrames }
+    }
+
+    private static func scan(_ f: ByteReader) throws -> MP3Audio {
+        var walk = Walk(f, try betweenTags(f))
+        guard let start = try walk.next() else { throw walk.nothingFound }
+        var audio: [(pos: Int, header: Header, mainDataBegin: Int)] = []
+        func add(_ found: (pos: Int, header: Header)) throws {
+            try audio.append((found.pos, found.header, mainDataBegin(f, found.header, at: found.pos)))
+        }
+        if try infoTag(f, start.header, at: start.pos) == nil { try add(start) }
+        while let found = try walk.next() { try add(found) }
         guard let first = audio.first else { throw MP3Error.noFrames }
         let h = first.header
         let frames = audio.enumerated().map { i, item in
@@ -206,7 +239,41 @@ public struct MP3Audio {
                 mainDataBegin: item.mainDataBegin, sideInfoSize: item.header.sideInfoSize,
                 hasCRC: item.header.hasCRC, time: Double(i * h.samples) / Double(h.sampleRate))
         }
-        return MP3Audio(frames: frames, junk: junk, sampleRate: h.sampleRate, channels: h.mono ? 1 : 2)
+        return MP3Audio(frames: frames, junk: walk.junk, sampleRate: h.sampleRate, channels: h.mono ? 1 : 2)
+    }
+
+    /// What the tags and the first frames tell of an MP3 file, without a walk through it.
+    struct Outline {
+        let sampleRate: Int
+        let channels: Int
+        /// From the first frame of sound to the tags at the end. Junk and tags among the frames,
+        /// which a scan leaves out, are in it.
+        let sound: Range<Int>
+        /// Seconds: from the frame count a Xing, Info or VBRI tag states, else from the size of the
+        /// sound and the first frame's bit rate. An estimate.
+        let duration: Double
+    }
+
+    /// Finds the same first frame as a scan, and throws the same error when there is none.
+    static func outline(_ f: ByteReader) throws -> Outline {
+        let range = try betweenTags(f)
+        var walk = Walk(f, range)
+        guard var first = try walk.next() else { throw walk.nothingFound }
+        let info = try infoTag(f, first.header, at: first.pos)
+        if info != nil {
+            guard let next = try walk.next() else { throw MP3Error.noFrames }
+            first = next
+        }
+        let h = first.header
+        let sound = first.pos..<range.upperBound
+        let bits = Double(sound.count) * 8
+        var duration = bits / Double(h.bitrate)
+        // A count that gives a bit rate no Layer III file has is wrong.
+        if let frames = info?.frames, frames > 0 {
+            let stated = Double(frames) * Double(h.samples) / Double(h.sampleRate)
+            if (8_000...330_000).contains(bits / stated) { duration = stated }
+        }
+        return Outline(sampleRate: h.sampleRate, channels: h.mono ? 1 : 2, sound: sound, duration: duration)
     }
 
     private init(frames: [MP3Frame], junk: [Range<Int>], sampleRate: Int, channels: Int) {

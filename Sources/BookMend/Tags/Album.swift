@@ -27,6 +27,6 @@ public enum Album {
     }
 
     private static func id3(_ f: ByteReader) throws -> String? {
-        try TrackNumbers.id3Frames(f).first(where: { $0.id == "TALB" }).map { TrackNumbers.decodeText($0.body) }
+        try TrackNumbers.id3Frames(f, ["TALB"]).first.map { TrackNumbers.decodeText($0.body) }
     }
 }

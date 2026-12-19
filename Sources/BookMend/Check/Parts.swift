@@ -15,7 +15,9 @@ struct Part {
     /// Seconds of sound.
     let duration: Double
     let number: TrackNumber
-    /// Bytes of sound that `soundHash` covers, to skip hashing files that cannot match.
+    /// Where the sound is in the file, in order: what is compared to find copies.
+    let sound: [Range<Int>]
+    /// Bytes of sound, to compare only files that can match.
     let soundBytes: Int
 
     struct Format: Hashable {
@@ -75,24 +77,24 @@ public enum Parts {
         return stem.range(of: #"( \(\d+\)| copy( \d+)?)$"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    /// The sound of a file as the byte ranges `soundHash` covers.
-    private static func soundRanges(_ url: URL) throws -> (file: ByteReader, ranges: [Range<Int>]) {
-        let f = try ByteReader(url)
-        if url.pathExtension.lowercased() == "mp3" {
-            var ranges: [Range<Int>] = []
-            for frame in try MP3Audio(url).frames {
-                let r = frame.offset..<(frame.offset + frame.size)
-                if let last = ranges.last, last.upperBound == r.lowerBound {
-                    ranges[ranges.count - 1] = last.lowerBound..<r.upperBound
-                } else {
-                    ranges.append(r)
-                }
+    /// The frames of an MP3 file as byte ranges, those that touch joined.
+    private static func frameRanges(_ mp3: MP3Audio) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        for frame in mp3.frames {
+            let r = frame.offset..<(frame.offset + frame.size)
+            if let last = ranges.last, last.upperBound == r.lowerBound {
+                ranges[ranges.count - 1] = last.lowerBound..<r.upperBound
+            } else {
+                ranges.append(r)
             }
-            return (f, ranges)
         }
-        guard f.count >= 8, try f.u32(at: 4) == 0x6674_7970 else { throw MP4Error.notMP4 }
-        let ranges = try Boxes.children(of: 0..<f.count, in: f).filter { $0.type == "mdat" }.map(\.body)
-        return (f, ranges)
+        return ranges
+    }
+
+    private static func hash(_ ranges: [Range<Int>], of f: ByteReader) throws -> String {
+        var hasher = SHA256()
+        for r in ranges { try f.forEachPiece(of: r) { hasher.update(bufferPointer: $0) } }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// The folder a book's paths are relative to (its root, or the folder that holds a
@@ -143,36 +145,80 @@ public enum Parts {
             ?? below(file.resolvingSymlinksInPath(), folder.resolvingSymlinksInPath())
     }
 
+    /// Reads what a mend needs to know, which for an MP3 file means every frame: its sound is then
+    /// its frames alone, and its length exact.
+    ///
     /// A part at `path` in a disc folder with no disc number in its tags takes the folder's.
     static func load(_ url: URL, path: String? = nil) throws -> Part {
-        let (_, ranges) = try soundRanges(url)
-        let bytes = ranges.reduce(0) { $0 + $1.count }
+        try part(url, path: path ?? url.lastPathComponent) { f in
+            let mp3 = try MP3Audio(f)
+            return (mp3.sampleRate, mp3.channels, frameRanges(mp3),
+                    Double(mp3.frames.count * (mp3.sampleRate >= 32000 ? 1152 : 576)) / Double(mp3.sampleRate))
+        }
+    }
+
+    /// As `load`, but an MP3 file is not read through: see `MP3Audio.Outline` for what its sound
+    /// and length then are. For the checks, which change nothing.
+    static func outline(_ url: URL, path: String) throws -> Part {
+        try part(url, path: path) { f in
+            let mp3 = try MP3Audio.outline(f)
+            return (mp3.sampleRate, mp3.channels, [mp3.sound], mp3.duration)
+        }
+    }
+
+    private static func part(
+        _ url: URL, path: String,
+        mp3: (ByteReader) throws -> (sampleRate: Int, channels: Int, sound: [Range<Int>], duration: Double)
+    ) throws -> Part {
+        let f = try ByteReader(url)
         let format: Part.Format
         let duration: Double
+        let sound: [Range<Int>]
         if url.pathExtension.lowercased() == "mp3" {
-            let mp3 = try MP3Audio(url)
-            format = Part.Format(codec: "mp3", sampleRate: mp3.sampleRate, channels: mp3.channels)
-            duration = Double(mp3.frames.count * (mp3.sampleRate >= 32000 ? 1152 : 576)) / Double(mp3.sampleRate)
+            let read = try mp3(f)
+            format = Part.Format(codec: "mp3", sampleRate: read.sampleRate, channels: read.channels)
+            duration = read.duration
+            sound = read.sound
         } else {
-            let mp4 = try MP4Audio(url)
+            let mp4 = try MP4Audio(url, in: f)
             let codec = mp4.config.map { "\(mp4.codec).40.\($0.objectType)" } ?? mp4.codec
             format = Part.Format(codec: codec, sampleRate: mp4.config?.sampleRate ?? 0, channels: mp4.config?.channels ?? 0)
             duration = mp4.soundDuration
+            sound = mp4.topLevel.filter { $0.type == "mdat" }.map(\.body)
         }
-        let path = path ?? url.lastPathComponent
-        var number = try TrackNumbers.numbers(in: ByteReader(url))
+        var number = try TrackNumbers.numbers(in: f)
         let folder = (path as NSString).deletingLastPathComponent
         if number.disc == nil, !folder.isEmpty { number.disc = Grouping.discNumber((folder as NSString).lastPathComponent) }
-        return Part(url: url, path: path, format: format, duration: duration, number: number, soundBytes: bytes)
+        return Part(url: url, path: path, format: format, duration: duration, number: number, sound: sound,
+                    soundBytes: sound.reduce(0) { $0 + $1.count })
     }
 
     /// SHA-256 of the sound alone: the `mdat` bodies of an MP4 file, or the frames of an MP3
     /// file. Tags, junk and the index are left out. Read in pieces.
     public static func soundHash(_ url: URL) throws -> String {
-        let (f, ranges) = try soundRanges(url)
-        var hasher = SHA256()
-        for r in ranges { try f.forEachPiece(of: r) { hasher.update(bufferPointer: $0) } }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let f = try ByteReader(url)
+        if url.pathExtension.lowercased() == "mp3" { return try hash(frameRanges(MP3Audio(f)), of: f) }
+        guard f.count >= 8, try f.u32(at: 4) == 0x6674_7970 else { throw MP4Error.notMP4 }
+        return try hash(Boxes.children(of: 0..<f.count, in: f).filter { $0.type == "mdat" }.map(\.body), of: f)
+    }
+
+    /// Bytes of sound compared at each end of a part before any is read through.
+    private static let endSize = 64 << 10
+
+    /// The first `n` bytes of the ranges, as ranges, and the last `n`. They overlap in a short part.
+    private static func ends(_ ranges: [Range<Int>], _ n: Int) -> [Range<Int>] {
+        var first: [Range<Int>] = [], last: [Range<Int>] = []
+        var left = n
+        for r in ranges where left > 0 {
+            first.append(r.prefix(left))
+            left -= first.last!.count
+        }
+        left = n
+        for r in ranges.reversed() where left > 0 {
+            last.append(r.suffix(left))
+            left -= last.last!.count
+        }
+        return first + last.reversed()
     }
 
     // MARK: Checks
@@ -186,19 +232,26 @@ public enum Parts {
     /// first in natural order among those without a copy suffix; when every copy has a suffix,
     /// or none does, it is the first in natural order.
     ///
+    /// Parts cut to one length are often all one size, so parts of one size are first told apart
+    /// by their two ends, and only those that agree there are read through. Parts called copies
+    /// have the same SHA-256 of all the sound `Part.sound` covers.
+    ///
     /// A part that cannot be read fails it all, with the error `failing` makes of it.
     static func duplicates(_ parts: [Part], failing: (Part, Error) -> Error = cannotCheck) throws -> [(extra: Part, kept: Part)] {
         var bySize: [Int: [Part]] = [:]
         for p in parts { bySize[p.soundBytes, default: []].append(p) }
         var out: [(Part, Part)] = []
-        for (_, group) in bySize where group.count > 1 {
+        /// Groups by the hash of the bytes `ranges` names. Natural order is kept in each group.
+        func grouped(_ parts: [Part], by ranges: (Part) -> [Range<Int>]) throws -> [[Part]] {
             var byHash: [String: [Part]] = [:]
-            for p in group {  // natural order is kept
-                do { byHash[try soundHash(p.url), default: []].append(p) } catch {
-                    throw failing(p, error)
-                }
+            for p in parts {
+                do { byHash[try hash(ranges(p), of: ByteReader(p.url)), default: []].append(p) } catch { throw failing(p, error) }
             }
-            for (_, same) in byHash where same.count > 1 {
+            return Array(byHash.values)
+        }
+        for (_, group) in bySize where group.count > 1 {
+            let alike = try grouped(group) { ends($0.sound, endSize) }.filter { $0.count > 1 }
+            for same in try alike.flatMap({ try grouped($0, by: \.sound) }) where same.count > 1 {
                 let kept = same.first { !hasCopySuffix($0.name) } ?? same[0]
                 for p in same where p.path != kept.path { out.append((p, kept)) }
             }
@@ -233,6 +286,14 @@ public enum Parts {
     /// A part that is not sound this can read is a finding, and the others are checked. A part
     /// that cannot be read now (its drive has gone, it is not there, it may not be opened) throws
     /// a `POSIXError` instead: without it nothing true can be said of the book.
+    ///
+    /// MP3 parts are not read through. Two copies of one that differ only in what is among or after
+    /// the frames and is not sound (junk, a tag in the middle) are therefore not found here, where
+    /// `Mender.mendParts` and `soundHash` compare the frames alone; what is called a copy here is
+    /// one there too. Which format most of a mixed book is in is weighed by the lengths their tags
+    /// state, or their size and first bit rate: for parts of a varying bit rate with no such tag,
+    /// in a book close to half one format and half another, `Mender.reencodeParts`, which counts
+    /// the frames, can come to the other format.
     public static func findings(for book: Book) throws -> [Finding] {
         if try unfinishedMend(of: book) {
             return [Finding(fault: .notHandled, detail: "a mend of this book did not finish; run unmend", spans: [])]
@@ -241,7 +302,7 @@ public enum Parts {
         var parts: [Part] = []
         var unreadable: [Finding] = []
         for (url, path) in zip(book.files, paths) {
-            do { parts.append(try load(url, path: path)) } catch let error as POSIXError {
+            do { parts.append(try outline(url, path: path)) } catch let error as POSIXError {
                 throw error
             } catch {
                 unreadable.append(Finding(fault: .notHandled, detail: "\(path) cannot be read (\(error)).", spans: []))

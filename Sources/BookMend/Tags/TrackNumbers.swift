@@ -67,7 +67,7 @@ public enum TrackNumbers {
 
     private static func id3(_ f: ByteReader) throws -> TrackNumber {
         var out = TrackNumber()
-        for (id, body) in try id3Frames(f) where id == "TRCK" || id == "TPOS" {
+        for (id, body) in try id3Frames(f, ["TRCK", "TPOS"]) {
             let (number, total) = parse(decodeText(body))
             if id == "TRCK" {
                 out.track = number
@@ -79,9 +79,10 @@ public enum TrackNumbers {
         return out
     }
 
-    /// The frames of an ID3v2.3 or 2.4 tag at the start of a file, as id and body, in order.
+    /// The frames with the `wanted` ids of an ID3v2.3 or 2.4 tag at the start of a file, as id and
+    /// body, in order. The others, a cover picture among them, are passed over without being read.
     /// Empty for any other version.
-    static func id3Frames(_ f: ByteReader) throws -> [(id: String, body: Data)] {
+    static func id3Frames(_ f: ByteReader, _ wanted: Set<String>) throws -> [(id: String, body: Data)] {
         guard f.count >= 10 else { return [] }
         let version = Int(try f.u8(at: 3))
         guard version == 3 || version == 4 else { return [] }
@@ -92,30 +93,33 @@ public enum TrackNumbers {
             guard b < 0x80 else { return [] }
             size = size << 7 | b
         }
-        let end = min(10 + size, f.count)
-        var tag = try f.bytes(10..<end)
-        if flags & 0x80 != 0 && version == 3 { tag = removeUnsynchronisation(tag) }
-        var pos = 0
+        var tag = f
+        var pos = 10
+        var end = min(10 + size, f.count)
+        if flags & 0x80 != 0 && version == 3 {
+            tag = ByteReader(data: removeUnsynchronisation(try f.bytes(10..<end)))
+            pos = 0
+            end = tag.count
+        }
+        /// Four bytes as a size: syncsafe in 2.4, plain in 2.3.
+        func number(at: Int) throws -> Int {
+            let b = try tag.bytes(at..<(at + 4)).map { Int($0) }
+            return version == 4 ? (b[0] << 21 | b[1] << 14 | b[2] << 7 | b[3]) : (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3])
+        }
         if flags & 0x40 != 0 {
-            // An extended header: its size is syncsafe and counts itself in 2.4, plain and
-            // without itself in 2.3.
-            guard tag.count >= 4 else { return [] }
-            let b = tag.prefix(4).map { Int($0) }
-            pos = version == 4 ? (b[0] << 21 | b[1] << 14 | b[2] << 7 | b[3]) : (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) + 4
+            // An extended header: its size counts itself in 2.4, and not in 2.3.
+            guard end - pos >= 4 else { return [] }
+            pos += try number(at: pos) + (version == 4 ? 0 : 4)
         }
         var frames: [(id: String, body: Data)] = []
-        while pos >= 0, tag.count - pos >= 10 {
-            let base = tag.startIndex + pos
-            let idBytes = tag[base..<base + 4]
+        while end - pos >= 10 {
+            let idBytes = try tag.bytes(pos..<(pos + 4))
             guard idBytes.first != 0, idBytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7f }) else { break }
-            let id = String(decoding: idBytes, as: UTF8.self)
-            let s = tag[(base + 4)..<(base + 8)].map { Int($0) }
-            let frameSize = version == 4 ? (s[0] << 21 | s[1] << 14 | s[2] << 7 | s[3]) : (s[0] << 24 | s[1] << 16 | s[2] << 8 | s[3])
+            let frameSize = try number(at: pos + 4)
             let start = pos + 10
-            guard frameSize >= 0, frameSize <= tag.count - start else { break }
-            if frameSize >= 1 {
-                frames.append((id, tag[(tag.startIndex + start)..<(tag.startIndex + start + frameSize)]))
-            }
+            guard frameSize <= end - start else { break }
+            let id = String(decoding: idBytes, as: UTF8.self)
+            if frameSize >= 1, wanted.contains(id) { frames.append((id, try tag.bytes(start..<(start + frameSize)))) }
             pos = start + frameSize
         }
         return frames
