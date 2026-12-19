@@ -15,6 +15,16 @@ public struct ListenResult: Sendable, Equatable {
     public var listened: Bool
     /// Packet indices for MP4, frame indices (into `MP3Audio.frames`) for MP3.
     public var damagedPackets: [Int]
+
+    /// For a result the app kept from an earlier listen, so that a mend need not listen again.
+    /// The packets are places in the file as it was then: keep its size and date with them, and
+    /// listen again when either has changed, or a mend would silence sound that is not damaged.
+    public init(findings: [Finding], completed: Bool, listened: Bool, damagedPackets: [Int]) {
+        self.findings = findings
+        self.completed = completed
+        self.listened = listened
+        self.damagedPackets = damagedPackets
+    }
 }
 
 /// Decodes every packet and reports where decoding fails, as spans with times.
