@@ -148,3 +148,18 @@ private func isOpen(_ url: URL) -> Bool {
     #expect(mkfifo(pipe.path, 0o600) == 0)
     #expect { try ByteReader(pipe) } throws: { ($0 as? POSIXError)?.code == .EFTYPE }
 }
+
+@Test func anOpenFileWaitsForItsReads() throws {
+    let url = try tempFile(Data(count: 100), "a.bin")
+    defer { remove(url) }
+    let f = try ByteReader(url)
+    var flags: [Int32] = []
+    for fd in Int32(0)..<Int32(1024) {
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(fd, F_GETPATH, &path) == 0 else { continue }
+        let name = String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        if name.hasSuffix(url.path) { flags.append(fcntl(fd, F_GETFL)) }
+    }
+    #expect(flags.count == 1 && flags.allSatisfy { $0 & O_NONBLOCK == 0 }, "\(flags)")
+    #expect(f.count == 100)
+}

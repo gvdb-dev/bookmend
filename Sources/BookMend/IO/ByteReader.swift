@@ -152,6 +152,7 @@ private final class OpenFile: @unchecked Sendable {
 
     init(_ path: String) throws {
         // Not blocking matters only for a pipe, which is refused below: opening one would wait.
+        // It is turned off again for a plain file, whose reads are to wait for the drive.
         var fd: Int32
         repeat { fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) } while fd < 0 && errno == EINTR
         guard fd >= 0 else { throw Self.failure(errno, path) }
@@ -161,6 +162,8 @@ private final class OpenFile: @unchecked Sendable {
             code = errno
         } else if info.st_mode & S_IFMT != S_IFREG {
             code = info.st_mode & S_IFMT == S_IFDIR ? EISDIR : EFTYPE
+        } else if fcntl(fd, F_SETFL, 0) != 0 {
+            code = errno
         }
         guard code == 0 else {
             close(fd)
@@ -231,9 +234,14 @@ final class ReadProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var total = 0
     private let before: (String) throws -> Void
+    /// Gets each path asked about (whether it is there, or what a folder holds). It can throw too.
+    let asking: (String) throws -> Void
 
     /// `before` gets the path of the file about to be read, and can make the read fail by throwing.
-    init(before: @escaping (String) throws -> Void = { _ in }) { self.before = before }
+    init(before: @escaping (String) throws -> Void = { _ in }, asking: @escaping (String) throws -> Void = { _ in }) {
+        self.before = before
+        self.asking = asking
+    }
 
     var bytes: Int { lock.withLock { total } }
 
