@@ -41,15 +41,24 @@ enum Grouping {
     ///
     /// Each album tag read is put in `albums`. `isCancelled` is asked before each file whose
     /// tags are read; nil when it returned true.
-    static func books(_ files: [URL], albums: inout [URL: String?], isCancelled: () -> Bool) -> [[URL]]? {
+    ///
+    /// Files that cannot be read now are put in `unreadable` (it may hold some already, which are
+    /// not in `files`). Any file without chapters may belong with one of those, so then only the
+    /// files with chapters are given as books: never a book with only some of its files.
+    static func books(_ files: [URL], albums: inout [URL: String?], unreadable: inout [(url: URL, error: Error)],
+                      isCancelled: () -> Bool) -> [[URL]]? {
         // One file is a book of its own, whatever its tags say: nothing to read.
-        if files.count == 1 { return [files] }
+        if files.count == 1, unreadable.isEmpty { return [files] }
         // A file with a chapter list is a whole book: no rule joins it to another.
         var chaptered: Set<URL> = []
         for url in files {
             if isCancelled() { return nil }
-            if hasChapters(url) { chaptered.insert(url) }
+            do {
+                if try hasChapters(url) { chaptered.insert(url) }
+            } catch { unreadable.append((url, error)) }
         }
+        let whole = files.filter(chaptered.contains).map { [$0] }
+        if !unreadable.isEmpty { return whole }
         var groups: [[URL]] = []
         var left: [URL] = []
 
@@ -58,7 +67,11 @@ enum Grouping {
         var albumKeys: [String] = []
         for url in files where !chaptered.contains(url) {
             if isCancelled() { return nil }
-            let read = Album.read(url)
+            let read: String?
+            do { read = try Album.tag(of: url) } catch {
+                unreadable.append((url, error))
+                return whole
+            }
             albums[url] = .some(read)
             guard let album = read else { left.append(url); continue }
             let key = album.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
@@ -84,7 +97,11 @@ enum Grouping {
         var numbered: [(URL, TrackNumber)] = []
         for url in left {
             if isCancelled() { return nil }
-            let numbers = TrackNumbers.read(url)
+            let numbers: TrackNumber
+            do { numbers = try TrackNumbers.numbers(in: ByteReader(url)) } catch {
+                unreadable.append((url, error))
+                return whole
+            }
             if numbers.track != nil { numbered.append((url, numbers)) }
         }
         let pairs = numbered.map { Pair(disc: $0.1.disc, track: $0.1.track!) }
@@ -115,12 +132,13 @@ enum Grouping {
     }
 
     /// True for an MP4 file with a QuickTime or Nero chapter list.
-    static func hasChapters(_ url: URL) -> Bool {
-        guard url.pathExtension.lowercased() != "mp3", let f = try? ByteReader(url), let audio = try? MP4Audio(url) else {
-            return false
-        }
-        let quickTime = (try? ChapterList.quickTime(f, audio)) ?? nil
-        let nero = (try? ChapterList.nero(f, audio)) ?? nil
+    /// Throws only when the file cannot be read now; one whose bytes make no sense has no list.
+    static func hasChapters(_ url: URL) throws -> Bool {
+        guard url.pathExtension.lowercased() != "mp3" else { return false }
+        let f = try ByteReader(url)
+        guard let audio = try ifWellFormed({ try MP4Audio(url, in: f) }) else { return false }
+        let quickTime = try ifWellFormed { try ChapterList.quickTime(f, audio) }
+        let nero = try ifWellFormed { try ChapterList.nero(f, audio) }
         return !(quickTime ?? []).isEmpty || !(nero ?? []).isEmpty
     }
 }

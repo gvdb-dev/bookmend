@@ -46,9 +46,13 @@ final class Runner {
         if !options.json { console.out(text + "\n") }
     }
 
-    /// A file that cannot be read: said on standard error, and the run goes on.
+    /// What `problem` has said. The walk and a check can meet the same file that cannot be read.
+    private var told: Set<String> = []
+
+    /// A file that cannot be read: said once on standard error, and the run goes on.
     func problem(_ path: String, _ why: String) {
-        console.err("\(path): \(why)\n")
+        let line = "\(path): \(why)\n"
+        if told.insert(line).inserted { console.err(line) }
         raise(2)
     }
 
@@ -397,13 +401,15 @@ final class Runner {
         let fm = FileManager.default
         let kept = Reencode.keptURL(for: item.url)
         guard fm.fileExists(atPath: kept.path) else { return .none }
+        let name = item.display
         let undoFile = undoFileURL(for: item.url)
         if fm.fileExists(atPath: undoFile.path) {
-            guard let data = try? Data(contentsOf: undoFile),
-                  let record = try? JSONDecoder().decode(UndoRecord.self, from: data),
-                  let keptHash = try? SafeUpdate.sha256(of: kept), keptHash == record.sha256After else { return .none }
+            do {
+                let data = try Data(contentsOf: undoFile)
+                guard let record = try? JSONDecoder().decode(UndoRecord.self, from: data),
+                      try SafeUpdate.sha256(of: kept) == record.sha256After else { return .none }
+            } catch { return refuse(reason(error)) }
         }
-        let name = item.display
         func refuse(_ why: String) -> Reverted {
             say("\(name): not unmended: \(why)")
             unmendReports.append(UnmendReport(file: name, unmended: false, note: why))

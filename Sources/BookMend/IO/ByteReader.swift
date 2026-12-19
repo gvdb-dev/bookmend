@@ -54,6 +54,13 @@ struct ByteReader: Sendable {
     func u32(at: Int) throws -> UInt32 { try number(at: at, as: UInt32.self) }
     func u64(at: Int) throws -> UInt64 { try number(at: at, as: UInt64.self) }
 
+    // The same, or nil where the file does not reach that far: for looking for a tag or a frame
+    // that may not be there. An error in reading is still thrown.
+    func u8(orNilAt at: Int) throws -> UInt8? { holds(at, 1) ? try u8(at: at) : nil }
+    func u16(orNilAt at: Int) throws -> UInt16? { holds(at, 2) ? try u16(at: at) : nil }
+    func u32(orNilAt at: Int) throws -> UInt32? { holds(at, 4) ? try u32(at: at) : nil }
+    func u64(orNilAt at: Int) throws -> UInt64? { holds(at, 8) ? try u64(at: at) : nil }
+
     /// A copy of the bytes in the range.
     func bytes(_ r: Range<Int>) throws -> Data {
         try check(r.lowerBound, r.count)
@@ -111,6 +118,12 @@ struct ByteReader: Sendable {
             }
         }
     }
+}
+
+/// The result of `body`, or nil when the bytes it read make no sense. An error in reading them is
+/// thrown: that says nothing about what is in the file.
+func ifWellFormed<T>(_ body: () throws -> T?) throws -> T? {
+    do { return try body() } catch is MP4Error { return nil }
 }
 
 /// An open file and the part of it last read. Small reads come from that window, so walking

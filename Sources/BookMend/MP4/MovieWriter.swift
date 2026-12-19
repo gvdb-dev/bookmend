@@ -59,8 +59,7 @@ enum MovieWriter {
     }
 
     /// The seconds stated by `mvhd`, the audio `tkhd` and the audio `mdhd`.
-    static func statedDurations(of audio: MP4Audio) throws -> [Double] {
-        let f = try ByteReader(audio.source)
+    static func statedDurations(of audio: MP4Audio, in f: ByteReader) throws -> [Double] {
         let d = try durations(of: audio, in: f)
         var out = [Double(try read(d.movie.field, in: f)) / Double(d.movie.scale)]
         if let track = d.track { out.append(Double(try read(track, in: f)) / Double(d.movie.scale)) }

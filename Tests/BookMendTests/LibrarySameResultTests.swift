@@ -87,7 +87,7 @@ enum LibraryBefore {
     struct Pair: Hashable { let disc: Int?; let track: Int }
 
     static func groups(_ files: [URL]) -> [[URL]] {
-        let chaptered = Set(files.filter(Grouping.hasChapters))
+        let chaptered = Set(files.filter { (try? Grouping.hasChapters($0)) ?? false })
         var groups: [[URL]] = []
         var left: [URL] = []
         var byAlbum: [String: [URL]] = [:]

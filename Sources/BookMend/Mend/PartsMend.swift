@@ -176,7 +176,16 @@ extension Mender {
 
     /// Every parts journal in a folder, 0.1.0's `.bookmend-parts-undo.json` included.
     public static func partsJournals(in folder: URL) -> [URL] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        (try? journals(in: folder)) ?? []
+    }
+
+    /// As `partsJournals`, but a folder that is there and cannot be listed throws.
+    private static func journals(in folder: URL) throws -> [URL] {
+        let names: [String]
+        do { names = try FileManager.default.contentsOfDirectory(atPath: folder.path) } catch {
+            if FileCheck.saysMissing(error) { return [] }
+            throw error
+        }
         return names.filter {
             $0 == partsUndoName || $0.range(of: #"^\.bookmend-parts-undo\.[0-9a-f]{12}\.json$"#, options: .regularExpression) != nil
         }.sorted().map { folder.appendingPathComponent($0) }
@@ -185,9 +194,14 @@ extension Mender {
     /// The journal of an earlier mend of this book, if any: one in the book's folder, or in a
     /// folder of its files, that says one of its parts or kept files can be where a file of the
     /// book is now.
-    /// A journal that cannot be read counts, so nothing is mended over it. Used by
-    /// `unmendParts(of:)` and to refuse a second mend, since renames change the paths.
-    public static func existingPartsJournal(for book: Book) -> URL? {
+    /// A journal that makes no sense counts, so nothing is mended over it. Used by
+    /// `unmendParts(of:)` and to refuse a second mend, since renames change the paths. Nil too
+    /// when the folders cannot be listed now: the mend and the checks ask again, and throw.
+    public static func existingPartsJournal(for book: Book) -> URL? { (try? partsJournal(for: book)) ?? nil }
+
+    /// As `existingPartsJournal`, but throws when a folder or a journal in it cannot be read
+    /// now: then it is not known whether there is one.
+    static func partsJournal(for book: Book) throws -> URL? {
         var folders = [Parts.folder(of: book)]
         for file in book.files {
             let folder = file.deletingLastPathComponent()
@@ -195,8 +209,9 @@ extension Mender {
         }
         for folder in folders {
             let mine = Set(book.files.compactMap { Parts.relativePath($0, in: folder)?.lowercased() })
-            for journal in partsJournals(in: folder) {
-                guard let record = try? readJournal(journal) else { return journal }
+            for journal in try journals(in: folder) {
+                let record: PartsUndoFile
+                do { record = try readJournal(journal) } catch is PartsError { return journal }
                 if !record.paths.isDisjoint(with: mine) { return journal }
             }
         }
@@ -212,8 +227,8 @@ extension Mender {
     static func mendParts(in folder: URL, order: PartOrder, dryRun: Bool,
                           hook: ((PartsStage) throws -> Void)?) throws -> PartsOutcome {
         let undoURL = folder.appendingPathComponent(partsUndoName)
-        if FileManager.default.fileExists(atPath: undoURL.path) { throw PartsError.undoFirst }
-        return try mendParts(of: Book(root: folder, files: Parts.files(in: folder)), order: order, dryRun: dryRun,
+        if try FileCheck.exists(undoURL) { throw PartsError.undoFirst }
+        return try mendParts(of: Book(root: folder, files: Parts.files(in: folder), album: nil), order: order, dryRun: dryRun,
                              journal: undoURL, hook: hook)
     }
 
@@ -230,7 +245,7 @@ extension Mender {
     static func mendParts(of book: Book, order: PartOrder, dryRun: Bool, journal undoURL: URL,
                           hook: ((PartsStage) throws -> Void)?) throws -> PartsOutcome {
         let fm = FileManager.default
-        if fm.fileExists(atPath: undoURL.path) || existingPartsJournal(for: book) != nil { throw PartsError.undoFirst }
+        if try FileCheck.exists(undoURL) || partsJournal(for: book) != nil { throw PartsError.undoFirst }
         let (folder, paths) = try Parts.layout(of: book)
         func url(_ path: String) -> URL { folder.appendingPathComponent(path) }
 
@@ -240,7 +255,7 @@ extension Mender {
                 throw PartsError.unreadable(path, Self.reason(error))
             }
         }
-        let extras = try Parts.duplicates(parts).map(\.extra.path)
+        let extras = try Parts.duplicates(parts) { PartsError.unreadable($0.path, reason($1)) }.map(\.extra.path)
         let kept = parts.filter { !extras.contains($0.path) }
         let ordered = try sorted(kept, by: order)
 
@@ -271,10 +286,10 @@ extension Mender {
         }
         let others = Set(everything.filter { !partPaths.contains($0.lowercased()) && !sidecarPaths.contains($0.lowercased()) }
             .map { $0.lowercased() })
-        func hasSidecar(_ path: String) -> Bool { fm.fileExists(atPath: url(path + sidecarSuffix).path) }
+        func hasSidecar(_ path: String) throws -> Bool { try FileCheck.exists(url(path + sidecarSuffix)) }
         for r in renames where others.contains(r.to.lowercased()) { throw PartsError.nameTaken(r.to) }
         // A part's undo file moves with it, so its new name must be free too.
-        for r in renames where hasSidecar(r.from) && others.contains((r.to + sidecarSuffix).lowercased()) {
+        for r in renames where try hasSidecar(r.from) && others.contains((r.to + sidecarSuffix).lowercased()) {
             throw PartsError.nameTaken(r.to + sidecarSuffix)
         }
 
@@ -296,8 +311,8 @@ extension Mender {
         var record = PartsUndoFile(
             tempID: id,
             phase: .planned,
-            renames: renames.map { .init(from: $0.from, temp: temp($0.from, id), to: $0.to, sidecar: hasSidecar($0.from) ? true : nil) },
-            trashed: extras.map { .init(name: $0, trashURL: nil, sidecar: hasSidecar($0) ? true : nil) },
+            renames: try renames.map { .init(from: $0.from, temp: temp($0.from, id), to: $0.to, sidecar: try hasSidecar($0.from) ? true : nil) },
+            trashed: try extras.map { .init(name: $0, trashURL: nil, sidecar: try hasSidecar($0) ? true : nil) },
             book: kept.map { p in renames.first { $0.from == p.path }?.to ?? p.path })
         do { try write(record, to: undoURL) } catch {
             throw PartsError.failed("Nothing was changed: the undo file could not be written (\(Self.reason(error))).")
@@ -314,7 +329,7 @@ extension Mender {
                 if record.trashed[i].sidecar == true {
                     var side: NSURL?
                     let source = url(record.trashed[i].name + sidecarSuffix)
-                    if fm.fileExists(atPath: source.path) {
+                    if try FileCheck.exists(source) {
                         try fm.trashItem(at: source, resultingItemURL: &side)
                         record.trashed[i].sidecarTrashURL = (side as URL?)?.absoluteString
                         try write(record, to: undoURL)
@@ -333,7 +348,7 @@ extension Mender {
             try write(record, to: undoURL)
             for (i, r) in record.renames.enumerated() {
                 try hook?(.beforeFinal(i))
-                if fm.fileExists(atPath: url(r.to).path) { throw PartsError.nameTaken(r.to) }
+                if try FileCheck.exists(url(r.to)) { throw PartsError.nameTaken(r.to) }
                 try fm.moveItem(at: url(r.temp), to: url(r.to))
                 try moveSidecar(r.sidecar, r.temp, r.to, in: folder)
             }
@@ -381,7 +396,7 @@ extension Mender {
     /// `existingPartsJournal(for:)` finds.
     @discardableResult
     public static func unmendParts(of book: Book) throws -> [String] {
-        guard let journal = existingPartsJournal(for: book) else {
+        guard let journal = try partsJournal(for: book) else {
             throw PartsError.failed("There is no undo file from an earlier mend of this book.")
         }
         return try unmendParts(journal: journal)
@@ -491,8 +506,15 @@ extension Mender {
                 remaining.trashed.append(t)
                 continue
             }
-            guard let from = URL(string: text), fm.fileExists(atPath: from.path) else {
-                notes.append("\(t.name) is no longer in the Trash, so it was not put back.")
+            let from = URL(string: text)
+            do {
+                guard let from, try FileCheck.exists(from) else {
+                    notes.append("\(t.name) is no longer in the Trash, so it was not put back.")
+                    continue
+                }
+            } catch {
+                notes.append("\(t.name) could not be put back: \(reason(error))")
+                remaining.trashed.append(t)
                 continue
             }
             if exists(t.name) {
@@ -500,7 +522,7 @@ extension Mender {
                 remaining.trashed.append(t)
                 continue
             }
-            do { try fm.moveItem(at: from, to: url(t.name)) } catch {
+            do { try fm.moveItem(at: from!, to: url(t.name)) } catch {
                 notes.append("\(t.name) could not be put back: \(reason(error))")
                 remaining.trashed.append(t)
                 continue
@@ -515,7 +537,12 @@ extension Mender {
                 remaining.trashed.append(stays)
                 continue
             }
-            guard let side = URL(string: text), fm.fileExists(atPath: side.path) else { continue }
+            guard let side = URL(string: text) else { continue }
+            do { guard try FileCheck.exists(side) else { continue } } catch {
+                notes.append("The undo file of \(t.name) could not be put back: \(reason(error))")
+                remaining.trashed.append(stays)
+                continue
+            }
             if exists(sideName) {
                 // The journal keeps it until the name is free, so the user is told how to free it.
                 notes.append("The undo file of \(t.name) was not put back: a file with that name is already in the folder. "
@@ -538,18 +565,24 @@ extension Mender {
         let fm = FileManager.default
         let source = folder.appendingPathComponent(from + sidecarSuffix)
         let target = folder.appendingPathComponent(to + sidecarSuffix)
-        guard fm.fileExists(atPath: source.path), !fm.fileExists(atPath: target.path) else { return }
+        guard try FileCheck.exists(source), try !FileCheck.exists(target) else { return }
         try fm.moveItem(at: source, to: target)
     }
 
     /// A journal of version 2 or 3, its paths inside its folder. Its Trash places are checked
-    /// one by one when the undo runs.
+    /// one by one when the undo runs. One that cannot be read now throws a `POSIXError`.
     static func readJournal(_ url: URL) throws -> PartsUndoFile {
         struct Version: Decodable { var version: Int }
         let data: Data
         let version: Int
         do {
-            data = try Data(contentsOf: url)
+            let f = try ByteReader(url)
+            data = try f.bytes(0..<f.count)
+        } catch {
+            guard FileCheck.saysMissing(error) else { throw error }
+            throw PartsError.failed("There is no readable undo file in this folder.")
+        }
+        do {
             version = try JSONDecoder().decode(Version.self, from: data).version
         } catch {
             throw PartsError.failed("There is no readable undo file in this folder.")

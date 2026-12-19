@@ -29,6 +29,16 @@ struct Walk {
     func display(_ book: Book) -> String {
         folderNames[realPath(book.root)] ?? book.root.path
     }
+
+    /// A path `Library` could not read, as the user would write it: `named` is what they called
+    /// the folder at the real path `root`.
+    func display(problem path: String, root: String, named: String) -> String {
+        let real = realPath(URL(fileURLWithPath: path))
+        if real == root { return named }
+        let (folder, name) = ((real as NSString).deletingLastPathComponent, (path as NSString).lastPathComponent)
+        guard let shown = folderNames[folder] else { return path }
+        return shown == "/" ? "/" + name : shown + "/" + name
+    }
 }
 
 private func realPath(_ url: URL) -> String { url.standardizedFileURL.resolvingSymlinksInPath().path }
@@ -67,10 +77,15 @@ func walk(_ paths: [String], books: Bool = true) -> Walk {
         let url = URL(fileURLWithPath: path)
         if isDirectory.boolValue {
             walkFolder(url, display: path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path, into: &result)
-            // The walk above has said what could not be read.
             let real = realPath(url)
             guard books, !inside(real), sorted.insert(real).inserted else { continue }
-            for book in Library.books(at: url).books where book.isParts {
+            let library = Library.books(at: url)
+            // The walk above has said which folders could not be read, but has read no file.
+            for p in library.problems {
+                let shown = result.display(problem: p.path, root: real, named: path)
+                if !result.problems.contains(where: { $0.path == shown }) { result.problems.append((shown, p.reason)) }
+            }
+            for book in library.books where book.isParts {
                 let files = book.files.map(realPath)
                 guard taken.isDisjoint(with: files) else { continue }
                 taken.formUnion(files)

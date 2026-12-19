@@ -149,7 +149,8 @@ public enum SafeUpdate {
     static func discard(_ copy: URL) -> Bool {
         let fm = FileManager.default
         var info = stat()
-        guard lstat(copy.path, &info) == 0 else { return true } // never created, or already swapped in
+        // Never created, or already swapped in. When the drive cannot say, it may still be there.
+        guard lstat(copy.path, &info) == 0 else { return errno == ENOENT || errno == ENOTDIR }
         if (try? fm.removeItem(at: copy)) != nil { return true }
         _ = chflags(copy.path, 0)
         _ = chmod(copy.path, 0o600)

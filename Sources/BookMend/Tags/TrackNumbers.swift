@@ -19,13 +19,15 @@ public enum TrackNumbers {
     static let largest = 9999
 
     /// Empty fields for a file with no tags, or tags that cannot be read. Never throws.
-    public static func read(_ url: URL) -> TrackNumber {
-        guard let f = try? ByteReader(url) else { return TrackNumber() }
-        if (try? f.u32(at: 0)).map({ $0 >> 8 == 0x49_4433 }) == true {
-            return (try? id3(f)) ?? TrackNumber()
-        }
-        return (try? mp4(f)) ?? TrackNumber()
+    public static func read(_ url: URL) -> TrackNumber { (try? numbers(in: ByteReader(url))) ?? TrackNumber() }
+
+    /// As `read`, but an error in reading the file is thrown: then it is not known which numbers
+    /// the file has. Empty fields are for tags that are not there or make no sense.
+    static func numbers(in f: ByteReader) throws -> TrackNumber {
+        try ifWellFormed { try startsWithID3(f) ? id3(f) : mp4(f) } ?? TrackNumber()
     }
+
+    static func startsWithID3(_ f: ByteReader) throws -> Bool { try f.u32(orNilAt: 0).map { $0 >> 8 == 0x49_4433 } ?? false }
 
     private static func valid(_ n: Int) -> Int? { n > 0 && n <= largest ? n : nil }
 

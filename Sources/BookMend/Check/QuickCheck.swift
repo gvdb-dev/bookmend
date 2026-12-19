@@ -29,7 +29,7 @@ public enum QuickCheck {
         if let moov = top.first(where: { $0.type == "moov" }), try Boxes.child("mvex", of: moov, in: f) != nil {
             return notHandled("It is a fragmented MP4 file.")
         }
-        let mp4 = try MP4Audio(url)
+        let mp4 = try MP4Audio(url, in: f)
         if let channels = mp4.config?.channels, channels > 2 {
             return notHandled("It has \(channels) channels, and only mono and stereo are handled.")
         }
@@ -38,7 +38,7 @@ public enum QuickCheck {
         if mp4.indexAtEnd {
             out.append(Finding(fault: .indexAtEnd, detail: nil, spans: []))
         }
-        let stated = try MovieWriter.statedDurations(of: mp4)
+        let stated = try MovieWriter.statedDurations(of: mp4, in: f)
         let sound = mp4.soundDuration
         if let wrong = stated.first(where: { abs($0 - sound) > tolerance }) {
             out.append(Finding(fault: .wrongLength,

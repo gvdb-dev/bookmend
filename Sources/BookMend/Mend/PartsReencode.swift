@@ -20,7 +20,7 @@ extension Mender {
 
     /// As `reencodeParts(of:dryRun:)` with the audio files directly in `folder` as the book.
     public static func reencodeParts(in folder: URL, dryRun: Bool = false) throws -> PartsReencodeOutcome {
-        try reencodeParts(of: Book(root: folder, files: Parts.files(in: folder)), dryRun: dryRun)
+        try reencodeParts(of: Book(root: folder, files: Parts.files(in: folder), album: nil), dryRun: dryRun)
     }
 
     /// Re-encodes only the parts of the book that are not in its main format (the
@@ -34,7 +34,14 @@ extension Mender {
     public static func reencodeParts(of book: Book, dryRun: Bool = false) throws -> PartsReencodeOutcome {
         var outcome = PartsReencodeOutcome()
         let (_, paths) = try Parts.layout(of: book)
-        let parts = zip(book.files, paths).compactMap { try? Parts.load($0, path: $1) }
+        var parts: [Part] = []
+        for (file, path) in zip(book.files, paths) {
+            // A part that is not sound this can read is left out. One that cannot be read now
+            // stops it: the format most of the book is in would not be known.
+            do { parts.append(try Parts.load(file, path: path)) } catch let error as POSIXError {
+                throw PartsError.unreadable(path, reason(error))
+            } catch {}
+        }
         guard let main = Parts.mainFormat(parts) else { return outcome }
         let odd = parts.filter { $0.format != main }
         let whyNot: String? = main.codec == "mp3" ? Reencode.mp3Reason : main.codec != "mp4a.40.2" ? mainNotAAC : nil

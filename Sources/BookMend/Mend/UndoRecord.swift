@@ -72,12 +72,15 @@ public enum Undo {
     }
 
     /// True when the undo file at `undoFile` is from a mend that never finished: `url` still
-    /// hashes to the record's `sha256Before`. An undo file that cannot be read is not.
+    /// hashes to the record's `sha256Before`. An undo file that makes no sense is not; one that
+    /// cannot be read now throws, as `url` does.
     public static func isUnfinished(_ undoFile: URL, for url: URL) throws -> Bool {
+        guard try FileCheck.exists(undoFile, link: true) else { return false }
         var info = stat()
-        guard lstat(undoFile.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              let data = try? Data(contentsOf: undoFile),
-              let record = try? JSONDecoder().decode(UndoRecord.self, from: data),
+        guard lstat(undoFile.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
+        let f = try ByteReader(undoFile)
+        let data = try f.bytes(0..<f.count)
+        guard let record = try? JSONDecoder().decode(UndoRecord.self, from: data),
               record.sha256Before != record.sha256After else { return false }
         return try SafeUpdate.sha256(of: url) == record.sha256Before
     }

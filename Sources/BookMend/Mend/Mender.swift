@@ -74,8 +74,7 @@ public enum Mender {
             : nil
         let chapters = only.contains(.chapters) ? try ChapterMend.prepare(url, into: &outcome) : nil
         if silence == nil && movie == nil && chapters == nil { return outcome }
-        var exists = stat()
-        if !unfinished, lstat(undoFile.path, &exists) == 0 {
+        if !unfinished, try FileCheck.exists(undoFile, link: true) {
             var planned: [Fault] = silence != nil ? [.soundDamaged] : []
             planned += (movie?.faults ?? []) + (chapters?.faults ?? [])
             outcome.refused += planned.map { ($0, earlierUndo) }
@@ -223,8 +222,9 @@ public enum Mender {
 
     /// The whole `moov` box of a file, as it is.
     private static func movieBox(of url: URL) throws -> Data {
-        let moov = try MP4Audio(url).moov
-        return try ByteReader(url).bytes(moov.start..<(moov.start + moov.size))
+        let f = try ByteReader(url)
+        let moov = try MP4Audio(url, in: f).moov
+        return try f.bytes(moov.start..<(moov.start + moov.size))
     }
 
     private struct NothingChanged: Error {}
@@ -315,11 +315,11 @@ enum SilenceMend {
     }
 
     private static func planMP4(_ url: URL, damaged: [Int]) throws -> MP4Plan {
-        let mp4 = try MP4Audio(url)
+        let file = try ByteReader(url)
+        let mp4 = try MP4Audio(url, in: file)
         guard let config = mp4.config else { return .refused("the sound is not AAC") }
         if config.objectType == 5 || config.objectType == 29 { return .refused("HE-AAC is not mended yet") }
         let table = mp4.packets
-        let file = try ByteReader(url)
         var edits: [Edit] = []
         var replaced: [Int] = []
         for i in Set(damaged).sorted() {
@@ -338,8 +338,8 @@ enum SilenceMend {
     }
 
     private static func planMP3(_ url: URL, damaged: [Int]) throws -> Plan {
-        let mp3 = try MP3Audio(url)
         let file = try ByteReader(url)
+        let mp3 = try MP3Audio(file)
         let frames = mp3.frames
         var edits: [Edit] = []
         var replaced: [Int] = []
@@ -371,7 +371,7 @@ enum SilenceMend {
             }
             if replace {
                 edits.append(Edit(offset: f.offset, original: try file.bytes(f.offset..<(f.offset + f.size)),
-                                  replacement: MP3Silence.frame(like: f, in: file)))
+                                  replacement: MP3Silence.frame(like: f)))
                 replaced.append(index)
                 isReplaced[index] = true
             }
@@ -402,7 +402,7 @@ enum SilenceMend {
         }
         switch plan.layout {
         case let .mp4(offsets, sizes, times, config):
-            let table = try MP4Audio(copy).packets
+            let table = try MP4Audio(copy, in: file).packets
             guard relocated || table.offsets == offsets, table.sizes == sizes, table.times == times else {
                 throw VerifyError("the packets moved")
             }
@@ -419,7 +419,7 @@ enum SilenceMend {
                 }
             }
         case let .mp3(offsets, sizes, times, sampleRate, channels):
-            let audio = try MP3Audio(copy)
+            let audio = try MP3Audio(file)
             guard audio.frames.map(\.offset) == offsets, audio.frames.map(\.size) == sizes,
                   audio.frames.map(\.time) == times else { throw VerifyError("the frames moved") }
             if plan.replaced.isEmpty { return }

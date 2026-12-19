@@ -54,7 +54,8 @@ public enum ListenThrough {
     private static func listenMP4(
         _ url: URL, _ pace: Pace, _ progress: (Double) -> Void, _ isCancelled: () -> Bool
     ) throws -> ListenResult {
-        let mp4 = try MP4Audio(url)
+        let file = try ByteReader(url)
+        let mp4 = try MP4Audio(url, in: file)
         var findings: [Finding] = []
         if mp4.sampleEntryCount > 1 {
             findings.append(Finding(fault: .mixedFormats, detail: "\(mp4.sampleEntryCount) sample descriptions", spans: []))
@@ -64,7 +65,6 @@ public enum ListenThrough {
             findings.append(Finding(fault: .notHandled, detail: "The sound is not AAC with one or two channels.", spans: []))
             return ListenResult(findings: findings, completed: true, listened: false, damagedPackets: [])
         }
-        let file = try ByteReader(url)
         let table = mp4.packets
         let (bad, completed) = try run(count: table.sizes.count, pace: pace, progress: progress, isCancelled: isCancelled) { i in
             // Packets of other sample descriptions need another decoder; they are left out.
@@ -83,9 +83,9 @@ public enum ListenThrough {
     private static func listenMP3(
         _ url: URL, _ pace: Pace, _ progress: (Double) -> Void, _ isCancelled: () -> Bool
     ) throws -> ListenResult {
-        let mp3 = try MP3Audio(url)
-        let decoder = try PacketDecoder(mp3SampleRate: mp3.sampleRate, channels: mp3.channels)
         let file = try ByteReader(url)
+        let mp3 = try MP3Audio(file)
+        let decoder = try PacketDecoder(mp3SampleRate: mp3.sampleRate, channels: mp3.channels)
         let frames = mp3.frames
         let (bad, completed) = try run(count: frames.count, pace: pace, progress: progress, isCancelled: isCancelled) { i in
             let f = frames[i]

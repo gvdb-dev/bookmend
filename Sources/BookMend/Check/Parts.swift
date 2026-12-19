@@ -39,10 +39,15 @@ public enum Parts {
     static func files(in folder: URL) throws -> [URL] {
         let urls = try FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
-        return urls
+        return try urls
             .filter { extensions.contains($0.pathExtension.lowercased()) }
             .filter { !$0.lastPathComponent.contains(".before-bookmend.") }  // an original kept by a re-encode
-            .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+            .filter { url in
+                do { return try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true } catch {
+                    if FileCheck.saysMissing(error) { return false }  // gone since the listing
+                    throw error
+                }
+            }
             .sorted { naturalLess($0.lastPathComponent, $1.lastPathComponent) }
     }
 
@@ -155,7 +160,7 @@ public enum Parts {
             duration = mp4.soundDuration
         }
         let path = path ?? url.lastPathComponent
-        var number = TrackNumbers.read(url)
+        var number = try TrackNumbers.numbers(in: ByteReader(url))
         let folder = (path as NSString).deletingLastPathComponent
         if number.disc == nil, !folder.isEmpty { number.disc = Grouping.discNumber((folder as NSString).lastPathComponent) }
         return Part(url: url, path: path, format: format, duration: duration, number: number, soundBytes: bytes)
@@ -172,10 +177,17 @@ public enum Parts {
 
     // MARK: Checks
 
+    /// What a check throws: the `POSIXError` itself for a part that cannot be read now.
+    private static func cannotCheck(_ part: Part, _ error: Error) -> Error {
+        error is POSIXError ? error : PartsError.unreadable(part.path, Mender.reason(error))
+    }
+
     /// Which parts are extra copies. In each group with the same sound the copy kept is the
     /// first in natural order among those without a copy suffix; when every copy has a suffix,
     /// or none does, it is the first in natural order.
-    static func duplicates(_ parts: [Part]) throws -> [(extra: Part, kept: Part)] {
+    ///
+    /// A part that cannot be read fails it all, with the error `failing` makes of it.
+    static func duplicates(_ parts: [Part], failing: (Part, Error) -> Error = cannotCheck) throws -> [(extra: Part, kept: Part)] {
         var bySize: [Int: [Part]] = [:]
         for p in parts { bySize[p.soundBytes, default: []].append(p) }
         var out: [(Part, Part)] = []
@@ -183,7 +195,7 @@ public enum Parts {
             var byHash: [String: [Part]] = [:]
             for p in group {  // natural order is kept
                 do { byHash[try soundHash(p.url), default: []].append(p) } catch {
-                    throw PartsError.unreadable(p.path, Mender.reason(error))
+                    throw failing(p, error)
                 }
             }
             for (_, same) in byHash where same.count > 1 {
@@ -197,18 +209,19 @@ public enum Parts {
     }
 
     /// True when a mend of the book stopped part way: its undo file is there and a part still
-    /// has a temporary name (or the undo file cannot be read).
-    static func unfinishedMend(of book: Book) -> Bool {
-        guard let file = Mender.existingPartsJournal(for: book) else { return false }
-        guard let record = try? Mender.readJournal(file) else { return true }
+    /// has a temporary name (or the undo file makes no sense). Throws when the disk cannot say.
+    static func unfinishedMend(of book: Book) throws -> Bool {
+        guard let file = try Mender.partsJournal(for: book) else { return false }
+        let record: PartsUndoFile
+        do { record = try Mender.readJournal(file) } catch is PartsError { return true }
         let folder = file.deletingLastPathComponent()
-        return record.renames.contains { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0.temp).path) }
+        return try record.renames.contains { try FileCheck.exists(folder.appendingPathComponent($0.temp)) }
     }
 
     /// The checks on the audio files directly in the folder, as one book.
     public static func findings(in folder: URL) throws -> [Finding] {
-        let book = Book(root: folder, files: try files(in: folder))
-        if unfinishedMend(of: book) {
+        let book = Book(root: folder, files: try files(in: folder), album: nil)
+        if try unfinishedMend(of: book) {
             return [Finding(fault: .notHandled, detail: "a mend of this folder did not finish; run unmend", spans: [])]
         }
         return try findings(for: book)
@@ -216,15 +229,21 @@ public enum Parts {
 
     /// Mixed formats, missing and repeated parts, and parts out of order in one book. Files are
     /// named by their path relative to the book's folder.
+    ///
+    /// A part that is not sound this can read is a finding, and the others are checked. A part
+    /// that cannot be read now (its drive has gone, it is not there, it may not be opened) throws
+    /// a `POSIXError` instead: without it nothing true can be said of the book.
     public static func findings(for book: Book) throws -> [Finding] {
-        if unfinishedMend(of: book) {
+        if try unfinishedMend(of: book) {
             return [Finding(fault: .notHandled, detail: "a mend of this book did not finish; run unmend", spans: [])]
         }
         let (_, paths) = try layout(of: book)
         var parts: [Part] = []
         var unreadable: [Finding] = []
         for (url, path) in zip(book.files, paths) {
-            do { parts.append(try load(url, path: path)) } catch {
+            do { parts.append(try load(url, path: path)) } catch let error as POSIXError {
+                throw error
+            } catch {
                 unreadable.append(Finding(fault: .notHandled, detail: "\(path) cannot be read (\(error)).", spans: []))
             }
         }

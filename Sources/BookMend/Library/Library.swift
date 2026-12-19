@@ -3,6 +3,9 @@ import Foundation
 /// What a walk of a file or folder found.
 public struct LibraryWalk: Sendable {
     public var books: [Book]
+    /// What could not be read, and why. Books that a file or disc folder named here may be part
+    /// of are not in `books`: the files beside it with no chapter list, or the disc folders beside
+    /// it. A book whose title alone could not be read is, under its file's or folder's name.
     public var problems: [(path: String, reason: String)]
     /// Total bytes of the books' files, for estimates.
     public var bytes: Int
@@ -62,7 +65,7 @@ public enum Library {
             if isCancelled() {
                 walker.stopped = true
             } else {
-                walker.books.append(Book(root: url, files: [url]))
+                walker.add(root: url, files: [url])
                 progress(LibraryProgress(folders: 0, files: 1, books: 1))
             }
         } else {
@@ -101,6 +104,8 @@ struct FolderEntries {
     var folders: [URL] = []
     /// The size of each of `files` the listing gave.
     var sizes: [URL: Int] = [:]
+    /// Audio files, by name, whose kind could not be read: they may or may not belong here.
+    var unreadable: [(url: URL, error: Error)] = []
 
     private static let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
 
@@ -109,14 +114,19 @@ struct FolderEntries {
     init(_ folder: URL, real: String? = nil) throws {
         let at = real.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? folder
         let listed = try FileManager.default.contentsOfDirectory(at: at, includingPropertiesForKeys: Self.keys)
-        var entries: [(name: String, values: URLResourceValues?)] = []
+        var entries: [(name: String, values: URLResourceValues)] = []
         for item in listed {
             let name = item.lastPathComponent
             if name.hasPrefix(".") { continue }
-            entries.append((name, try? item.resourceValues(forKeys: Set(Self.keys))))
+            do { entries.append((name, try item.resourceValues(forKeys: Set(Self.keys)))) } catch {
+                // One that has gone since the listing is not there.
+                if Library.isAudio(name), !FileCheck.saysMissing(error) {
+                    unreadable.append((folder.appendingPathComponent(name, isDirectory: false), error))
+                }
+            }
         }
         for (name, values) in entries.sorted(by: { Parts.naturalLess($0.name, $1.name) }) {
-            guard let values, values.isSymbolicLink != true else { continue }
+            guard values.isSymbolicLink != true else { continue }
             if values.isDirectory == true {
                 // Built from the folder's own URL, so paths keep the form the caller gave.
                 folders.append(folder.appendingPathComponent(name, isDirectory: true))
@@ -168,6 +178,20 @@ private struct Walker {
         return entries
     }
 
+    /// Adds a book, its title from the first file's album tag: `album` when that is already read.
+    mutating func add(root: URL, files: [URL], album: String?? = nil) {
+        let title: String?
+        if let album {
+            title = album
+        } else {
+            do { title = try Album.tag(of: files[0]) } catch {
+                problems.append((files[0].path, Mender.reason(error)))
+                title = nil
+            }
+        }
+        books.append(Book(root: root, files: files, album: title))
+    }
+
     /// `key` is the folder's real path. Links are never followed, so a subfolder's real path
     /// is its parent's and its name.
     mutating func walk(_ folder: URL, key: String, listed: FolderEntries? = nil, isRoot: Bool = false) {
@@ -184,33 +208,43 @@ private struct Walker {
         }
         // Disc folders are listed once: what a disc folder not taken holds is walked as listed.
         var discListings: [URL: FolderEntries] = [:]
+        var lostDiscs: Set<URL> = []
         for sub in entries.folders where Grouping.discNumber(sub.lastPathComponent) != nil {
             if stop() { return }
-            if let e = try? list(sub) { discListings[sub] = e }
+            do {
+                let e = try list(sub)
+                if e.unreadable.isEmpty { discListings[sub] = e } else {
+                    problems += e.unreadable.map { ($0.url.path, Mender.reason($0.error)) }
+                    lostDiscs.insert(sub)
+                }
+            } catch {
+                problems.append((sub.path, Mender.reason(error)))
+                lostDiscs.insert(sub)
+            }
         }
-        var found: [Book] = []
         var subfolders = entries.folders
         let discs = Grouping.discs(in: entries.folders) { discListings[$0] }
-        if discs.count >= 2 {
-            found.append(Book(root: folder, files: discs.flatMap(\.files)))
-            let taken = Set(discs.map(\.folder))
+        var discBook: [URL] = []
+        if discs.count >= 2 || !lostDiscs.isEmpty {
+            let taken = lostDiscs.union(discs.map(\.folder))
             subfolders.removeAll { taken.contains($0) }
+            // With a disc that cannot be read, the book would have only some of its files.
+            if lostDiscs.isEmpty { discBook = discs.flatMap(\.files) }
         }
         var albums: [URL: String?] = [:]
-        guard let groups = Grouping.books(entries.files, albums: &albums, isCancelled: isCancelled) else {
+        var unreadable = entries.unreadable
+        let groups = Grouping.books(entries.files, albums: &albums, unreadable: &unreadable, isCancelled: isCancelled)
+        problems += unreadable.map { ($0.url.path, Mender.reason($0.error)) }
+        guard let groups else {
             stopped = true
             return
         }
+        let before = books.count
+        if !discBook.isEmpty { add(root: folder, files: discBook) }
         for group in groups {
-            let root = group.count == 1 ? group[0] : folder
-            if let album = albums[group[0]] {
-                found.append(Book(root: root, files: group, album: album))
-            } else {
-                found.append(Book(root: root, files: group))
-            }
+            add(root: group.count == 1 ? group[0] : folder, files: group, album: albums[group[0]])
         }
-        books += found
-        if !found.isEmpty { report() }
+        if books.count > before { report() }
         let base = key.hasSuffix("/") ? key : key + "/"
         for sub in subfolders {
             walk(sub, key: base + sub.lastPathComponent, listed: discListings[sub])

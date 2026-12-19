@@ -41,8 +41,10 @@ public struct MP4Audio {
         return moov.start > mdat.start
     }
 
-    public init(_ url: URL) throws {
-        let f = try ByteReader(url)
+    public init(_ url: URL) throws { try self.init(url, in: ByteReader(url)) }
+
+    /// As `init(_:)`, with the file already open.
+    init(_ url: URL, in f: ByteReader) throws {
         guard f.count >= 8 else { throw MP4Error.notMP4 }
         guard try f.u32(at: 4) == 0x66747970 else { throw MP4Error.notMP4 } // "ftyp"
         let top = try Boxes.children(of: 0..<f.count, in: f)
