@@ -192,24 +192,46 @@ private func problems(_ walk: LibraryWalk) -> [String] { walk.problems.map { ($0
     #expect(Library.books(at: dir).books.map(\.files.count) == [8])
 }
 
-@Test func aPartWhoseNameFitsNoBookIsNotCalledMissing() throws {
+@Test func aPartWhoseNameFitsNoBookIsABookOfItsOwn() throws {
     let dir = try makeFolder()
     defer { try? FileManager.default.removeItem(at: dir) }
     // Joined by their track numbers: their names say nothing.
     for (n, name) in ["Ash", "Birch", "Cedar"].enumerated() { try mp3(dir, "\(name).mp3", frames: 40 + n, track: "\(n + 1)/3") }
     #expect(Library.books(at: dir).books.map(\.files.count) == [3])
-    let birch = dir.appendingPathComponent("Birch.mp3")
-    try lock(birch)
+    try lock(dir.appendingPathComponent("Birch.mp3"))
     let walk = Library.books(at: dir)
     #expect(shown(walk) == [["Ash.mp3", "Cedar.mp3"], ["Birch.mp3"]])
     #expect(problems(walk) == ["Birch.mp3"])
-    let joined = try #require(walk.books.first)
-    #expect { try Parts.findings(for: joined) } throws: {
-        isDenied($0) && (($0 as? POSIXError)?.userInfo[NSFilePathErrorKey] as? String)?.hasSuffix("/Birch.mp3") == true
+}
+
+@Test func aLockedFileBesideABookHidesNothingOfIt() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    /// A part with an album and a track number.
+    func part(_ name: String, frames: Int, track: String) throws {
+        func text(_ id: String, _ text: String) -> Data { Data(id.utf8) + [0, 0, 0, UInt8(text.utf8.count + 1), 0, 0, 3] + Data(text.utf8) }
+        let tags = text("TALB", "Trees") + text("TRCK", track)
+        let sound = Fixtures.makeMP3(frames: frames).dropFirst(Fixtures.mp3TagSize)
+        try (Data("ID3".utf8) + [4, 0, 0, 0, 0, 0, UInt8(tags.count)] + tags + sound).write(to: dir.appendingPathComponent(name))
     }
-    // With nothing beside it that cannot be read, the part is missing.
-    try FileManager.default.removeItem(at: birch)
-    #expect(try Parts.findings(for: joined).map(\.fault) == [.partMissing])
+    // The third part is not there, and the second is there twice.
+    try part("Ash.mp3", frames: 40, track: "1/4")
+    try part("Birch.mp3", frames: 41, track: "2/4")
+    try part("Birch copy.mp3", frames: 41, track: "2/4")
+    try part("Dogwood.mp3", frames: 42, track: "4/4")
+    try mp3(dir, "Unrelated.mp3", frames: 50, album: "Rain")
+    try lock(dir.appendingPathComponent("Unrelated.mp3"))
+    let walk = Library.books(at: dir)
+    #expect(problems(walk) == ["Unrelated.mp3"])
+    let book = try #require(walk.books.first { $0.isParts })
+    #expect(book.files.count == 4)
+    let faults = try Parts.findings(for: book).map(\.fault)
+    #expect(faults.contains(.partMissing) && faults.contains(.partDuplicated), "\(faults)")
+    #expect(try Mender.mendParts(of: book, order: .tracks, dryRun: true).trashed == ["Birch copy.mp3"])
+    let mend = Output()
+    #expect(mend.run(["mend", "--only", "parts", "--order", "tracks", "--dry-run", dir.path]) == 2)
+    #expect(mend.out.contains("would move Birch copy.mp3 to the Trash"), "\(mend.out)")
+    #expect(mend.err.contains("Unrelated.mp3: "), "\(mend.err)")
 }
 
 @Test func aFileAloneInItsFolderIsABookWhateverItsTags() throws {
@@ -252,6 +274,22 @@ private func problems(_ walk: LibraryWalk) -> [String] { walk.problems.map { ($0
     let named = Output()
     #expect(named.run(["check", dir.path]) == 2)
     #expect(named.err.contains("\(book.path): CD2/01.mp3 cannot be read ("), "\(named.err)")
+}
+
+@Test func aDiscWhoseKindIsNotKnownIsNotLeftOutOfItsBook() throws {
+    let dir = try makeFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    for disc in 1...3 { for n in 1...2 { try mp3(dir, "Rain/CD\(disc)/0\(n).mp3", frames: 40) } }
+    // Files with a disc's name are no discs.
+    for n in 1...2 { try mp3(dir, "Snow/Part \(n).mp3", frames: 40) }
+    let denied = ReadProbe(asking: {
+        if $0.hasSuffix("/CD2") || $0.hasSuffix("/Part 1.mp3") { throw POSIXError(.EACCES) }
+    })
+    ReadProbe.$current.withValue(denied) {
+        let walk = Library.books(at: dir)
+        #expect(shown(walk) == [["Part 1.mp3", "Part 2.mp3"]])
+        #expect(problems(walk) == ["CD2", "Rain", "Part 1.mp3"])
+    }
 }
 
 @Test func anEntryWhoseKindIsNotKnownIsAProblem() throws {

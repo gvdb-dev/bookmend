@@ -294,8 +294,8 @@ public enum Parts {
     /// A part that is not sound this can read is a finding, and the others are checked. A part
     /// that cannot be read now (its drive has gone, it is not there, it may not be opened) throws
     /// a `POSIXError` instead, its path under `NSFilePathErrorKey`: without it nothing true can be
-    /// said of the book. So does a file beside the parts that cannot be read, when a part seems
-    /// missing or out of order and the names do not say which files are the book's: it may be the part.
+    /// said of the book. A file that could not be read and shares no name pattern with the parts is
+    /// named by the walk (`LibraryWalk.problems`), not here.
     ///
     /// MP3 parts are not read through. Two copies of one that differ only in what is among or after
     /// the frames and is not sound (junk, a tag in the middle) are therefore not found here, where
@@ -326,32 +326,12 @@ public enum Parts {
         if let f = mixedFormats(parts) { out.append(f) }
         let dups = try duplicates(parts)
         let extras = Set(dups.map(\.extra.path))
-        let gaps = missing(parts.filter { !extras.contains($0.path) })
-        let disorder = order(parts.filter { !extras.contains($0.path) })
-        if gaps != nil || disorder != nil { try checkNeighbours(of: book) }
-        if let gaps { out.append(gaps) }
+        if let f = missing(parts.filter { !extras.contains($0.path) }) { out.append(f) }
         out += dups.map {
             Finding(fault: .partDuplicated, detail: "\($0.extra.path) has the same sound as \($0.kept.path).", spans: [])
         }
-        if let disorder { out.append(disorder) }
+        if let f = order(parts.filter { !extras.contains($0.path) }) { out.append(f) }
         return out + unreadable
-    }
-
-    /// Throws when a file beside the parts cannot be read now and may be one of them. A library
-    /// puts such a file with the parts its name fits. When the parts have no one pattern of names
-    /// (they were joined by album or track number) it fits none, and is a book of its own there.
-    private static func checkNeighbours(of book: Book) throws {
-        let names = Set(book.files.map { Grouping.skeleton($0.lastPathComponent) })
-        guard names.count > 1 || names.contains(nil) else { return }
-        let folder = folder(of: book)
-        let mine = Set(book.files.map(\.lastPathComponent))
-        // The files of a disc book are all those of its disc folders.
-        guard book.files.allSatisfy({ relativePath($0, in: folder) == $0.lastPathComponent }) else { return }
-        for other in try files(in: folder) where !mine.contains(other.lastPathComponent) {
-            do { _ = try ByteReader(other) } catch {
-                if !FileCheck.saysMissing(error) { throw error }
-            }
-        }
     }
 
     /// The book's format when its parts are not all one: the one most of its sound is in, a tie

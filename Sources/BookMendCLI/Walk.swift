@@ -83,9 +83,10 @@ func walk(_ paths: [String], books: Bool = true) -> Walk {
             guard books, !inside(real), sorted.insert(real).inserted else { continue }
             let library = Library.books(at: url)
             // The walk above has said which folders could not be read, but has read no file.
+            var said = Set(result.problems.map(\.path))
             for p in library.problems {
                 let shown = result.display(problem: p.path, root: real, named: path)
-                if !result.problems.contains(where: { $0.path == shown }) { result.problems.append((shown, p.reason)) }
+                if said.insert(shown).inserted { result.problems.append((shown, p.reason)) }
             }
             for book in library.books where book.isParts {
                 let files = book.files.map(realPath)

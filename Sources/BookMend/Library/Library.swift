@@ -217,7 +217,11 @@ private struct Walker {
         }
         // Disc folders are listed once: what a disc folder not taken holds is walked as listed.
         var discListings: [URL: FolderEntries] = [:]
-        var lostDiscs: Set<URL> = []
+        // An entry of a kind not known with a disc's name is taken for a disc. Audio files are not:
+        // "Part 1.mp3" is named as one too.
+        var lostDiscs = Set(entries.unreadable.map(\.url).filter {
+            Grouping.discNumber($0.lastPathComponent) != nil && !Library.isAudio($0.lastPathComponent)
+        })
         for sub in entries.folders where Grouping.discNumber(sub.lastPathComponent) != nil {
             if stop() { return }
             do { discListings[sub] = try list(sub) } catch {
