@@ -134,7 +134,7 @@ for (fault, reason) in outcome.refused {
 
 - Damage in the first two or three packets of a file cannot be told from the decoder's start-up, so it is not seen.
 - A damaged MP3 frame header is not reported yet.
-- The length of an MP3 is checked where the file states one (a Xing, Info or VBRI header) and the header does not fit the file's size. A Xing header with no byte count is caught only when it is far out. A wrong VBRI header, and one in a file whose sample rate changes on the way, is reported and not mended. A missing header is not added.
+- The length of an MP3 is checked where the file states one (a Xing, Info or VBRI header) and the header does not fit the file's size. A Xing header with a wrong frame count and a right byte count, or none, is caught only when it is far out. When there is less sound than the header says, the file was probably cut short: that is reported and the header is left alone. A wrong VBRI header, and one in a file whose sample rate changes on the way, is reported and not mended. A missing header is not added.
 
 ## Background
 

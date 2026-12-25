@@ -160,7 +160,7 @@ private let joined = front + piece(100) + piece(400) + piece(200)
     #expect(try MP3Audio.outline(ByteReader(url)).info?.frames == 400)
 }
 
-@Test func aFileCutShortSaysSo() throws {
+@Test func aFileCutShortSaysSoAndIsLeft() throws {
     let whole = front + piece(400)
     let data = whole.prefix(whole.count * 6 / 10)
     let url = try file(data)
@@ -168,11 +168,11 @@ private let joined = front + piece(100) + piece(400) + piece(200)
     let found = try QuickCheck.findings(for: url)
     #expect(found.map(\.fault) == [.wrongLength])
     #expect(found[0].detail == "says 0:00:10, sound is 0:00:06; the end of the file may be missing")
+    // The one sign that some of the book is not there is kept.
     let outcome = try Mender.mend(url)
-    #expect(outcome.mended == [.wrongLength])
-    #expect(try QuickCheck.findings(for: url).isEmpty)
-    try Undo.revert(url, with: try #require(outcome.undo))
+    #expect(outcome.mended.isEmpty && outcome.refused.map(\.0) == [.wrongLength])
     #expect(try Data(contentsOf: url) == data)
+    #expect(try QuickCheck.findings(for: url) == found)
 }
 
 @Test func anInfoTagBecomesXingWhenTheBitRateVaries() throws {
@@ -200,7 +200,7 @@ private let joined = front + piece(100) + piece(400) + piece(200)
         defer { remove(url) }
         let found = try QuickCheck.findings(for: url)
         #expect(found.map(\.fault) == [.wrongLength])
-        #expect(found.first?.detail?.contains("sound is \(clock)") == true, "\(found)")
+        #expect(found.first?.detail == "says 0:00:02, sound is \(clock)")
         let outcome = try Mender.mend(url, only: [.length])
         #expect(outcome.mended.isEmpty && outcome.refused.map(\.0) == [.wrongLength])
         #expect(outcome.refused.first?.1.contains(why) == true)
@@ -250,4 +250,57 @@ private let joined = front + piece(100) + piece(400) + piece(200)
         defer { remove(cut) }
         #expect(try QuickCheck.findings(for: cut).isEmpty)
     }
+}
+
+@Test func anInfoCountIsCheckedAgainstTheSizeThoughItsBytesAreRight() throws {
+    let url = try file(front + piece(1000, name: "Info", states: 500))
+    defer { remove(url) }
+    #expect(try QuickCheck.findings(for: url).map(\.fault) == [.wrongLength])
+    #expect(try Mender.mend(url).mended == [.wrongLength])
+}
+
+@Test func aCountNoBitRateCouldGiveIsReadThrough() throws {
+    let url = try file(front + piece(1000, states: 100))
+    defer { remove(url) }
+    #expect(try QuickCheck.findings(for: url).map(\.fault) == [.wrongLength])
+}
+
+@Test func tagsAtTheJoinsDoNotMakeTheBitRateVary() throws {
+    // Sound of 64 kbit/s, each piece after a tag in a frame of 128.
+    let url = try file(front + piece(100, name: "Info", slow: true) + piece(500, name: "Info", slow: true))
+    defer { remove(url) }
+    #expect(try Mender.mend(url).mended == [.wrongLength])
+    let at = Fixtures.mp3TagSize + tagAt
+    #expect(try Data(contentsOf: url)[at..<at + 4] == Data("Info".utf8))
+}
+
+/// The tag sits after side info whose size depends on the version, mono or stereo, and a checksum.
+@Test(arguments: [
+    // Second to fourth byte of the header, the frame's size, the tag's place, seconds a frame.
+    ([0xFB, 0x90, 0x04], 417, 36, 1152.0 / 44100),  // MPEG-1, stereo
+    ([0xFA, 0x90, 0x04], 417, 36, 1152.0 / 44100),  // with a checksum, the tag where LAME puts it
+    ([0xFA, 0x90, 0x04], 417, 38, 1152.0 / 44100),  // with a checksum, the tag after it
+    ([0xF3, 0x80, 0xC4], 208, 13, 576.0 / 22050),   // MPEG-2, mono
+    ([0xF3, 0x80, 0x04], 208, 21, 576.0 / 22050),   // MPEG-2, stereo
+    ([0xE3, 0x80, 0xC4], 417, 13, 576.0 / 11025),   // MPEG-2.5, mono
+] as [([UInt8], Int, Int, Double)])
+func everyKindOfFrameIsMended(_ header: [UInt8], _ size: Int, _ at: Int, _ seconds: Double) throws {
+    let frame = Data([0xFF] + header) + Data(count: size - 4)
+    var tag = frame
+    let fields = Array("Info".utf8) + be(7) + be(100) + be(101 * size) + [UInt8](repeating: 0, count: 100)
+    tag.replaceSubrange(at..<at + fields.count, with: fields)
+    // A cover makes the tag before the sound larger than the sound.
+    let cover = 900_000
+    let id3 = Data("ID3".utf8) + Data([4, 0, 0] + [21, 14, 7, 0].map { UInt8(cover >> $0 & 0x7F) }) + Data(count: cover)
+    let url = try file(id3 + tag + (0..<1000).reduce(into: Data()) { out, _ in out.append(frame) })
+    defer { remove(url) }
+    let clock = Finding.clock(1000 * seconds)
+    #expect(try QuickCheck.findings(for: url).first?.detail == "says \(Finding.clock(100 * seconds)), sound is \(clock)")
+    #expect(try Mender.mend(url, only: [.length]).mended == [.wrongLength])
+    let after = try Data(contentsOf: url)
+    #expect(number(after, id3.count + at + 8) == 1000)
+    #expect(number(after, id3.count + at + 12) == 1001 * size)
+    let places = after[(id3.count + at + 16)..<(id3.count + at + 116)]
+    #expect(places.enumerated().allSatisfy { abs(Int($1) - $0 * 256 / 100) <= 1 })
+    #expect(try QuickCheck.findings(for: url).isEmpty)
 }

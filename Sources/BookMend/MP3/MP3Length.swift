@@ -25,13 +25,12 @@ struct MP3Length {
         let bytes = Double(outline.sound.upperBound - info.frame.lowerBound)
         guard MP3Audio.possibleBitrates.contains(bytes * 8 / stated) else { return false }
         // The seconds of sound in the bytes the tag does not count, or counts and are not there.
-        if let said = info.bytes, said > 0 {
-            return abs(bytes - Double(said)) * stated / Double(said) <= QuickCheck.tolerance
-        }
+        if let said = info.bytes, said > 0,
+           abs(bytes - Double(said)) * stated / Double(said) > QuickCheck.tolerance { return false }
         // Info is the name for one bit rate all through, so the size alone gives the length. With
-        // Xing the rate varies, and nothing short of a walk tells more.
+        // Xing the rate varies, and a wrong count of frames that could be true passes here.
         guard info.kind == .info else { return true }
-        return abs(outline.duration - stated) <= QuickCheck.tolerance
+        return abs(Double(outline.sound.count) * 8 / Double(outline.bitrate) - stated) <= QuickCheck.tolerance
     }
 
     var finding: Finding {
@@ -56,10 +55,13 @@ extension MP3Audio {
         return frames.allSatisfy { $0.header & Self.rateBits == first.header & Self.rateBits }
     }
 
-    /// True when the frames are not all of one bit rate.
-    var bitrateVaries: Bool {
+    /// True when the frames of sound are not all of one bit rate. The tags left at the joins of a
+    /// file made of several are often in a frame of another rate, and do not count.
+    func bitrateVaries(in f: ByteReader) throws -> Bool {
         guard let first = frames.first else { return false }
-        return frames.contains { $0.header & 0xF000 != first.header & 0xF000 }
+        return try frames.contains {
+            try $0.header & 0xF000 != first.header & 0xF000 && !Self.holdsTag(f, frameAt: $0.offset)
+        }
     }
 
     /// The version and the sample rate in a frame's header.

@@ -24,6 +24,11 @@ enum MP3LengthMend {
             outcome.refused.append((.wrongLength, why))
             return nil
         }
+        // Less sound than stated is most often a file cut short: the length it states is then the
+        // one sign that some of the book is not there, and is not to be tidied away.
+        guard length.sound > length.stated else {
+            return refuse("there is less sound than the length says, so the end may be missing; look for another copy")
+        }
         let audio = length.audio, info = length.info
         guard info.kind != .vbri, let framesAt = info.framesAt else {
             return refuse("the length is stored in a way (VBRI) that is not mended yet")
@@ -48,7 +53,7 @@ enum MP3LengthMend {
             }
         }
         // Info says that the bit rate never changes, so a player would seek by it.
-        if info.kind == .info, audio.bitrateVaries { put(0x5869_6E67, at: info.at) }
+        if info.kind == .info, try audio.bitrateVaries(in: f) { put(0x5869_6E67, at: info.at) }
         // The encoder's part ends with a checksum of the frame up to it. One that was right is kept
         // right; the length in bytes in it is corrected, and its checksum of the sound is left, as
         // it is when damaged sound is silenced.

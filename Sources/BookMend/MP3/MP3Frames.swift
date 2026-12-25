@@ -143,6 +143,11 @@ public struct MP3Audio {
         var encoderAt: Int?
     }
 
+    static func holdsTag(_ f: ByteReader, frameAt pos: Int) throws -> Bool {
+        guard let h = try layer3(f, at: pos) else { return false }
+        return try infoTag(f, h, at: pos) != nil
+    }
+
     /// Nil for a frame of sound.
     private static func infoTag(_ f: ByteReader, _ h: Header, at pos: Int) throws -> InfoTag? {
         let frame = pos..<(pos + h.length)
