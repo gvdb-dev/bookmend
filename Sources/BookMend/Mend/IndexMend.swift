@@ -25,7 +25,7 @@ enum IndexMend {
         case "m4b", "m4a":
             break
         case "mp3":
-            // An MP3 has no index to move and no stated length to correct: nothing to do.
+            // An MP3 has no index to move, and `MP3LengthMend` corrects its stated length.
             return nil
         default:
             throw MP4Error.notMP4

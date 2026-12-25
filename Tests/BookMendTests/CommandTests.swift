@@ -460,11 +460,11 @@ private func runOffPool(_ args: [String]) async -> (code: Int32, out: String, er
     let named = run(["mend", mp3.path, "--only", "index,silence"])
     #expect(named.code == 0)
     #expect(named.out.isEmpty)
-    #expect(named.err == "\(mp3.path): index and length are not checked in MP3 files\n")
+    #expect(named.err == "\(mp3.path): an MP3 file has no index to move\n")
 
     let json = run(["mend", mp3.path, "--only=length", "--json"])
     #expect(json.code == 0)
-    #expect(json.err == "\(mp3.path): index and length are not checked in MP3 files\n")
+    #expect(json.err.isEmpty)
     let reports = try JSONSerialization.jsonObject(with: Data(json.out.utf8)) as? [[String: Any]]
     #expect((reports?.first?["refused"] as? [Any])?.isEmpty == true)
 

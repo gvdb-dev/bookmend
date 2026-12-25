@@ -34,7 +34,7 @@ BookMend needs macOS 15 or later, runs on Apple silicon and Intel, and has no de
 - **Chapters that disagree or are broken**. They are cleaned up and written back.
 - **Missing, repeated or misordered parts** of a book kept as several files. The order is mended by renaming, a repeated part goes to the Trash, and a missing part is reported.
 
-MP3 files are checked for damaged sound and for parts. The index and the length are M4B and M4A only.
+MP3 files are checked for damaged sound, for parts and for a wrong length. Several MP3 files joined end to end often keep the length of the first, so players show a few minutes of a long book and may stop there; the length and the seek table are written again, and the sound is not touched. The index and the chapters are M4B and M4A only.
 
 ### How books are found
 
@@ -58,9 +58,9 @@ bookmend unmend <files or folders>...
 
 Common options: `--json`, `-h` or `--help`, `--version`.
 
-- `check` reads the structure of each file, which is fast: an index stored at the end, a wrong length, chapters that disagree or are broken. For each book in parts it also looks for missing, repeated and misordered parts, and mixed formats.
+- `check` reads the structure of each file, which is fast (an MP3 is read through only when its length looks wrong): an index stored at the end, a wrong length, chapters that disagree or are broken. For each book in parts it also looks for missing, repeated and misordered parts, and mixed formats.
 - `listen` also decodes every packet of sound and reports where it is damaged, with the times, how much is lost, and whether the copy is worth replacing.
-- `mend` fixes what it can. Without `--only` it does silence, index, length, chapters and parts. Damaged sound is replaced with silence of the same length, so nothing moves. In an MP3 only the frames found damaged are changed, and bytes between frames that are not sound, such as a Lyrics3 block, are left as they are. On an MP3 the index and length mends are skipped; if you name them in `--only`, BookMend says so on standard error. `--dry-run` says what would change and writes nothing.
+- `mend` fixes what it can. Without `--only` it does silence, index, length, chapters and parts. Damaged sound is replaced with silence of the same length, so nothing moves. In an MP3 only the frames found damaged are changed, and bytes between frames that are not sound, such as a Lyrics3 block, are left as they are. An MP3 has no index, so that mend is skipped; if you name it in `--only`, BookMend says so on standard error. `--dry-run` says what would change and writes nothing.
 - `unmend` puts a file back exactly as it was, puts back the parts of a book under their old names, and puts back the original of a re-encoded file.
 
 Folders are searched, subfolders included, for `.m4b`, `.m4a` and `.mp3` files. Hidden files are left out.
@@ -134,6 +134,7 @@ for (fault, reason) in outcome.refused {
 
 - Damage in the first two or three packets of a file cannot be told from the decoder's start-up, so it is not seen.
 - A damaged MP3 frame header is not reported yet.
+- The length of an MP3 is checked where the file states one (a Xing, Info or VBRI header) and the header does not fit the file's size. A Xing header with no byte count is caught only when it is far out. A wrong VBRI header, and one in a file whose sample rate changes on the way, is reported and not mended. A missing header is not added.
 
 ## Background
 

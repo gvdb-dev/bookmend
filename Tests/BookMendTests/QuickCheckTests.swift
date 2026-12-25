@@ -208,7 +208,7 @@ private func soundIsUntouched(_ before: URL, _ after: URL) throws -> Bool {
     defer { try? FileManager.default.removeItem(at: mp3) }
     try Fixtures.makeMP3(frames: 50).write(to: mp3)
     #expect(try QuickCheck.findings(for: mp3).isEmpty)
-    // The index and length mends do not apply to an MP3: they are skipped, not refused.
+    // The index mend does not apply to an MP3, and this one states no length: skipped, not refused.
     let outcome = try Mender.mend(mp3, only: [.index, .length])
     #expect(outcome.mended.isEmpty)
     #expect(outcome.refused.isEmpty)

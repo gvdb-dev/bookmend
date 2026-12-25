@@ -124,19 +124,56 @@ public struct MP3Audio {
         return h.version == 3 ? Int((try f.u16(orNilAt: side) ?? 0) >> 7) : Int(try f.u8(orNilAt: side) ?? 0)
     }
 
-    /// The Xing, Info or VBRI tag a frame holds in place of sound, with the number of frames it
-    /// states (nil when it states none). Nil for a frame of sound.
-    private static func infoTag(_ f: ByteReader, _ h: Header, at pos: Int) throws -> (frames: Int?, Void)? {
+    /// The Xing, Info or VBRI tag a frame holds in place of sound.
+    struct InfoTag {
+        enum Kind { case xing, info, vbri }
+        let kind: Kind
+        /// The frame that holds it, and where in the file the tag itself begins.
+        let frame: Range<Int>
+        let at: Int
+        /// The number of frames it states, itself left out, and of bytes; nil when it states none.
+        var frames: Int?
+        var bytes: Int?
+        /// Where the count of frames, the count of bytes and the 100 places to seek to are, in a
+        /// Xing or Info tag that has them.
+        var framesAt: Int?
+        var bytesAt: Int?
+        var seekAt: Int?
+        /// What an encoder adds after a tag with every field in it (36 bytes, a checksum last).
+        var encoderAt: Int?
+    }
+
+    /// Nil for a frame of sound.
+    private static func infoTag(_ f: ByteReader, _ h: Header, at pos: Int) throws -> InfoTag? {
+        let frame = pos..<(pos + h.length)
         let after = pos + 4 + h.sideInfoSize
         for at in [after, after + 2] {
-            if let tag = try f.u32(orNilAt: at), tag == 0x5869_6E67 || tag == 0x496E_666F {
-                // Flags, the first for a frame count, then the count.
-                guard let flags = try f.u32(orNilAt: at + 4), flags & 1 != 0 else { return (nil, ()) }
-                return (try f.u32(orNilAt: at + 8).map(Int.init), ())
+            guard let name = try f.u32(orNilAt: at), name == 0x5869_6E67 || name == 0x496E_666F else { continue }
+            var tag = InfoTag(kind: name == 0x5869_6E67 ? .xing : .info, frame: frame, at: at)
+            // Flags for the fields that are there, then the fields in this order.
+            guard let flags = try f.u32(orNilAt: at + 4) else { return tag }
+            var next = at + 8
+            func field(_ flag: UInt32, _ size: Int) -> Int? {
+                guard flags & flag != 0 else { return nil }
+                defer { next += size }
+                return next + size <= frame.upperBound ? next : nil
             }
+            tag.framesAt = field(1, 4)
+            tag.bytesAt = field(2, 4)
+            tag.seekAt = field(4, 100)
+            _ = field(8, 4)
+            if flags & 15 == 15, next + 36 <= frame.upperBound { tag.encoderAt = next }
+            tag.frames = try tag.framesAt.flatMap { try f.u32(orNilAt: $0).map(Int.init) }
+            tag.bytes = try tag.bytesAt.flatMap { try f.u32(orNilAt: $0).map(Int.init) }
+            return tag
         }
         // Version, delay and quality (2 bytes each), the bytes of sound, then the frames.
-        if try f.u32(orNilAt: pos + 36) == 0x5642_5249 { return (try f.u32(orNilAt: pos + 36 + 14).map(Int.init), ()) }
+        if try f.u32(orNilAt: pos + 36) == 0x5642_5249 {
+            var tag = InfoTag(kind: .vbri, frame: frame, at: pos + 36)
+            tag.bytes = try f.u32(orNilAt: pos + 36 + 10).map(Int.init)
+            tag.frames = try f.u32(orNilAt: pos + 36 + 14).map(Int.init)
+            return tag
+        }
         return nil
     }
 
@@ -272,7 +309,16 @@ public struct MP3Audio {
         /// False when `duration` is from the bit rate. With a varying rate it can then be wrong by
         /// many times: a book can open with a quiet frame of a tenth of the rate of the rest.
         let statesDuration: Bool
+        /// The tag in the first frame, and the seconds its count of frames comes to, true or not.
+        /// Nil without a tag, and for a tag with no count.
+        let info: InfoTag?
+        let stated: Double?
+        /// Bits per second of the first frame of sound.
+        let bitrate: Int
     }
+
+    /// Bits per second a whole Layer III file can come to.
+    static let possibleBitrates = 8_000.0...330_000.0
 
     /// Finds the same first frame as a scan, and throws the same error when there is none.
     static func outline(_ f: ByteReader) throws -> Outline {
@@ -289,13 +335,15 @@ public struct MP3Audio {
         let bits = Double(sound.count) * 8
         var duration = bits / Double(h.bitrate)
         var states = false
+        var stated: Double?
         // A count that gives a bit rate no Layer III file has is wrong.
         if let frames = info?.frames, frames > 0 {
-            let stated = Double(frames) * Double(h.samples) / Double(h.sampleRate)
-            if (8_000...330_000).contains(bits / stated) { (duration, states) = (stated, true) }
+            let seconds = Double(frames) * Double(h.samples) / Double(h.sampleRate)
+            if possibleBitrates.contains(bits / seconds) { (duration, states) = (seconds, true) }
+            stated = seconds
         }
         return Outline(sampleRate: h.sampleRate, channels: h.mono ? 1 : 2, sound: sound, duration: duration,
-                       statesDuration: states)
+                       statesDuration: states, info: info, stated: stated, bitrate: h.bitrate)
     }
 
     private init(frames: [MP3Frame], junk: [Range<Int>], sampleRate: Int, channels: Int) {

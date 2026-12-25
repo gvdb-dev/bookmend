@@ -5,13 +5,23 @@ public enum QuickCheck {
     /// More than this many seconds between a stated length and the sound is a fault.
     static let tolerance = 1.0
 
-    /// An MP3 has no index, stated length or chapter list checked here, so it has no findings.
-    /// Any extension other than `.m4b`, `.m4a` and `.mp3` throws `MP4Error.notMP4`.
+    /// An MP3 has no index or chapter list checked here, only the length it states, if it does. It
+    /// is read through only when the tag that states it does not fit the size of the file; one with
+    /// no sound this can read has no findings. Any extension other than `.m4b`, `.m4a` and `.mp3` throws `MP4Error.notMP4`.
     public static func findings(for url: URL) throws -> [Finding] {
         switch url.pathExtension.lowercased() {
         case "m4b", "m4a": return try mp4Findings(url)
-        case "mp3": return []
+        case "mp3": return try mp3Findings(ByteReader(url))
         default: throw MP4Error.notMP4
+        }
+    }
+
+    private static func mp3Findings(_ f: ByteReader) throws -> [Finding] {
+        do {
+            guard let length = try MP3Length.wrong(in: f) else { return [] }
+            return [length.finding]
+        } catch is MP3Error {
+            return []
         }
     }
 

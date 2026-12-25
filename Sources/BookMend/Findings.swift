@@ -93,7 +93,7 @@ public struct Finding: Codable, Equatable, Sendable {
     }
 
     private func with(_ base: String, _ tail: String) -> String {
-        if let detail, !detail.isEmpty { return base + " " + detail + tail }
+        if let detail, !detail.isEmpty { return base + " " + detail + (detail.hasSuffix(".") ? "" : ".") + tail }
         return base + tail
     }
 

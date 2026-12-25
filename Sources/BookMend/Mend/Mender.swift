@@ -73,16 +73,18 @@ public enum Mender {
             ? try IndexMend.prepare(url, index: only.contains(.index), length: only.contains(.length), into: &outcome)
             : nil
         let chapters = only.contains(.chapters) ? try ChapterMend.prepare(url, into: &outcome) : nil
-        if silence == nil && movie == nil && chapters == nil { return outcome }
+        let mp3Length = only.contains(.length) ? try MP3LengthMend.prepare(url, into: &outcome) : nil
+        if silence == nil && movie == nil && chapters == nil && mp3Length == nil { return outcome }
         if !unfinished, try FileCheck.exists(undoFile, link: true) {
             var planned: [Fault] = silence != nil ? [.soundDamaged] : []
-            planned += (movie?.faults ?? []) + (chapters?.faults ?? [])
+            planned += (movie?.faults ?? []) + (mp3Length != nil ? [.wrongLength] : []) + (chapters?.faults ?? [])
             outcome.refused += planned.map { ($0, earlierUndo) }
             return outcome
         }
         if dryRun {
             if silence != nil { outcome.mended.append(.soundDamaged) }
             if let movie { outcome.mended += movie.faults }
+            if mp3Length != nil { outcome.mended.append(.wrongLength) }
             if let chapters { outcome.mended += chapters.faults }
             return outcome
         }
@@ -97,7 +99,8 @@ public enum Mender {
         var record: UndoRecord?
         do {
             try SafeUpdate.update(url, change: { copy in
-                if let silence { try SilenceMend.apply(silence, to: copy) }
+                let edits = (silence?.edits ?? []) + (mp3Length.map { [$0.edit] } ?? [])
+                if !edits.isEmpty { try SilenceMend.apply(edits, to: copy) }
                 if movie != nil || chapters != nil {
                     var moov = try movie?.moov ?? Self.movieBox(of: copy)
                     var appended = false
@@ -125,10 +128,11 @@ public enum Mender {
                         layout = l
                     }
                 }
-                if silence == nil && layout == nil { throw NothingChanged() }
+                if edits.isEmpty && layout == nil { throw NothingChanged() }
                 try afterChange?(copy)
             }, verify: { copy in
                 if let silence { try SilenceMend.check(copy, plan: silence, originalSize: size, relocated: layout != nil) }
+                if let mp3Length { try MP3LengthMend.check(copy, plan: mp3Length) }
                 if let movie {
                     try IndexMend.check(copy, plan: movie, indexMoved: movie.fixIndex && !indexRefused,
                                         source: url, silence: silence, changedTrack: chapters?.changedTrack)
@@ -141,7 +145,8 @@ public enum Mender {
                 let made = UndoRecord(
                     fileName: name, sha256Before: before, sha256After: try SafeUpdate.sha256(of: copy),
                     originalLayout: layout,
-                    soundChanges: silence?.edits.map { SoundChange(offset: $0.offset, original: $0.original) } ?? [])
+                    soundChanges: ((mp3Length.map { [$0.edit] } ?? []) + (silence?.edits ?? []))
+                        .map { SoundChange(offset: $0.offset, original: $0.original) })
                 guard try Undo.restores(made, from: copy) else { throw UndoError.notProven }
                 try Undo.write(made, to: undoFile)
                 record = made
@@ -160,6 +165,7 @@ public enum Mender {
         if let movie {
             outcome.mended += movie.faults.filter { !($0 == .indexAtEnd && indexRefused) }
         }
+        if mp3Length != nil { outcome.mended.append(.wrongLength) }
         if let chapters { outcome.mended += chapters.faults }
         outcome.undo = record
         outcome.undoFile = undoFile
@@ -297,10 +303,10 @@ enum SilenceMend {
     }
 
     /// Writes the replacements into the working copy, at the offsets of the file before any mend.
-    static func apply(_ plan: Plan, to copy: URL) throws {
+    static func apply(_ edits: [Edit], to copy: URL) throws {
         let handle = try FileHandle(forUpdating: copy)
         defer { try? handle.close() }
-        for edit in plan.edits {
+        for edit in edits {
             try handle.seek(toOffset: UInt64(edit.offset))
             try handle.write(contentsOf: edit.replacement)
         }
