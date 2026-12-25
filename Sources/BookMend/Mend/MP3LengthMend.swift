@@ -29,7 +29,7 @@ enum MP3LengthMend {
         guard length.sound > length.stated else {
             return refuse("there is less sound than the length says, so the end may be missing; look for another copy")
         }
-        let audio = length.audio, info = length.info
+        let audio = try MP3Audio(f), info = length.info
         guard info.kind != .vbri, let framesAt = info.framesAt else {
             return refuse("the length is stored in a way (VBRI) that is not mended yet")
         }
@@ -52,8 +52,11 @@ enum MP3LengthMend {
                 tag[at - info.frame.lowerBound + i] = place
             }
         }
-        // Info says that the bit rate never changes, so a player would seek by it.
-        if info.kind == .info, try audio.bitrateVaries(in: f) { put(0x5869_6E67, at: info.at) }
+        // Info says that the bit rate never changes, and players then go by the size of the file and
+        // not by the count. That is wrong when the rate varies, and when the size is not all sound:
+        // the pieces of a joined file bring their covers with them.
+        let bySize = Double(bytes) * 8 / Double(length.bitrate)
+        if info.kind == .info, try abs(bySize - length.sound) > QuickCheck.tolerance || audio.bitrateVaries(in: f) { put(0x5869_6E67, at: info.at) }
         // The encoder's part ends with a checksum of the frame up to it. One that was right is kept
         // right; the length in bytes in it is corrected, and its checksum of the sound is left, as
         // it is when damaged sound is silenced.

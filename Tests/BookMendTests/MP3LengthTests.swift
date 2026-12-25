@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 import BookMendFixtures
@@ -303,4 +304,27 @@ func everyKindOfFrameIsMended(_ header: [UInt8], _ size: Int, _ at: Int, _ secon
     let places = after[(id3.count + at + 16)..<(id3.count + at + 116)]
     #expect(places.enumerated().allSatisfy { abs(Int($1) - $0 * 256 / 100) <= 1 })
     #expect(try QuickCheck.findings(for: url).isEmpty)
+}
+
+/// Apple's reader goes by the size of a file whose tag is called Info.
+@Test func aFileJoinedWithItsCoversStatesALengthAppleReadsRight() throws {
+    let cover = Data("ID3".utf8) + Data([4, 0, 0] + [21, 14, 7, 0].map { UInt8(200_000 >> $0 & 0x7F) }) + Data(count: 200_000)
+    let one = cover + piece(400, name: "Info")
+    let url = try file((0..<10).reduce(into: Data()) { out, _ in out.append(one) })
+    defer { remove(url) }
+    #expect(try Mender.mend(url).mended == [.wrongLength])
+    let sound = 4009.0 * 1152 / 44100
+    let read = try AVAudioFile(forReading: url)
+    #expect(abs(Double(read.length) / read.fileFormat.sampleRate - sound) < 0.2)
+    // The size of the file and what the tag says fit now, so it is not read through again.
+    let probe = ReadProbe()
+    #expect(try ReadProbe.$current.withValue(probe) { try QuickCheck.findings(for: url) }.isEmpty)
+    #expect(probe.bytes < 500_000)
+}
+
+@Test func theCountedLengthIsTheScansOwn() throws {
+    for data in [joined, front + sound(300), front + piece(50) + Data(count: 700) + sound(40, slow: true)] {
+        let f = ByteReader(data: data)
+        #expect(abs(try MP3Audio.soundDuration(f) - Double(try MP3Audio(f).frames.count) * 1152 / 44100) < 1e-6)
+    }
 }

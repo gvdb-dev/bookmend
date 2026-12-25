@@ -281,6 +281,14 @@ public struct MP3Audio {
         var nothingFound: MP3Error { sawOtherLayer ? .notLayer3 : .noFrames }
     }
 
+    /// Hands over the header of each frame a scan finds, and throws the same errors.
+    static func forEachFrame(_ f: ByteReader, _ body: (UInt32) -> Void) throws {
+        var walk = Walk(f, try betweenTags(f))
+        guard let start = try walk.next() else { throw walk.nothingFound }
+        if try infoTag(f, start.header, at: start.pos) == nil { body(start.header.raw) }
+        while let found = try walk.next() { body(found.header.raw) }
+    }
+
     private static func scan(_ f: ByteReader) throws -> MP3Audio {
         var walk = Walk(f, try betweenTags(f))
         guard let start = try walk.next() else { throw walk.nothingFound }

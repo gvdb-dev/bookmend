@@ -5,7 +5,8 @@ import Foundation
 /// keep the tag of the first, and then play as if they ended with it.
 struct MP3Length {
     let info: MP3Audio.InfoTag
-    let audio: MP3Audio
+    /// Bits per second of the first frame of sound.
+    let bitrate: Int
     /// Seconds.
     let stated: Double
     let sound: Double
@@ -15,10 +16,9 @@ struct MP3Length {
     static func wrong(in f: ByteReader) throws -> MP3Length? {
         let outline = try MP3Audio.outline(f)
         guard let info = outline.info, let stated = outline.stated, !fits(outline, info, stated) else { return nil }
-        let audio = try MP3Audio(f)
-        let sound = audio.soundDuration
+        let sound = try MP3Audio.soundDuration(f)
         guard abs(stated - sound) > QuickCheck.tolerance else { return nil }
-        return MP3Length(info: info, audio: audio, stated: stated, sound: sound)
+        return MP3Length(info: info, bitrate: outline.bitrate, stated: stated, sound: sound)
     }
 
     private static func fits(_ outline: MP3Audio.Outline, _ info: MP3Audio.InfoTag, _ stated: Double) -> Bool {
@@ -41,12 +41,13 @@ struct MP3Length {
 }
 
 extension MP3Audio {
-    /// Seconds of sound. Files put together from several can change their rate on the way, so each
-    /// frame is counted at its own.
-    var soundDuration: Double {
+    /// Seconds of sound, counted without keeping the frames, of which a long file has millions.
+    /// Files put together from several can change their rate on the way, so each frame is counted
+    /// at its own.
+    static func soundDuration(_ f: ByteReader) throws -> Double {
         var counts: [UInt32: Int] = [:]
-        for frame in frames { counts[frame.header & Self.rateBits, default: 0] += 1 }
-        return counts.reduce(0) { $0 + Double($1.value) * Self.seconds(ofFrame: $1.key) }
+        try forEachFrame(f) { counts[$0 & rateBits, default: 0] += 1 }
+        return counts.reduce(0) { $0 + Double($1.value) * seconds(ofFrame: $1.key) }
     }
 
     /// True when every frame is of the same length in time.

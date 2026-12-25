@@ -39,7 +39,8 @@ public enum Mender {
     ///
     /// With `.silence` in `only` and no `listen`, every packet is decoded first, as
     /// `ListenThrough.findings` does, also with `dryRun`: several seconds for a long book. Pass
-    /// the listen result already made, or leave `.silence` out, to plan in a fraction of a second.
+    /// the listen result already made, or leave `.silence` out, to plan in a fraction of a second
+    /// (longer for an MP3 whose length looks wrong, which is read through).
     public static func mend(
         _ url: URL,
         only: Set<Mend> = Set(Mend.allCases).subtracting([.reencode, .parts]),
