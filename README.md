@@ -139,6 +139,13 @@ for (fault, reason) in outcome.refused {
 
 Why audiobooks freeze, and how BookMend mends them: [Mending audiobook files](https://gvdb.dev/writing/bookmend-mending-audiobook-files/).
 
+## Related
+
+- [epubmend](https://github.com/gvdb-dev/epubmend): the same idea for EPUB books that will not open or that Kindle refuses
+- [Awesome Book Tools](https://awesomebooktools.com/): software and shops for keeping your own ebooks and audiobooks, a list we maintain
+- [VoxCarrel](https://voxcarrel.com): a Mac app that keeps ebooks and audiobooks in one library
+- [Gleeman](https://gleemanapp.com): a free iPhone player for audiobooks you own
+
 ## Licence
 
 Apache 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). The BookMend name and icon are not covered by the licence.
